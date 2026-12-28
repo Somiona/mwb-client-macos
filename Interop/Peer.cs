@@ -119,7 +119,15 @@ if (offer.Type != PackageType.ClipboardDragDrop || offer.Src != mac.Src || offer
 var destination = Read();
 if (destination.Type != PackageType.ClipboardDragDropOperation || destination.Des != server)
     throw new InvalidDataException("Unexpected drop target");
+if (Read().Type != PackageType.Clipboard)
+    throw new InvalidDataException("Missing clipboard offer");
 Console.WriteLine("PASS  Clipboard identity, streamed file, authenticated end and exact contents");
+
+// Ask for a push before opening the reverse control socket. Hold the clipboard
+// handshake until a second copy is announced, with no sleeps or timing guesses.
+Send(new DATA { Type = PackageType.ClipboardAsk, Src = server, Des = mac.Src, MachineName = "WINDOWS" });
+using var callback = await clipboard.AcceptSocketAsync(timeout.Token);
+callback.ReceiveTimeout = 10000;
 
 // Open a second connection as Windows would after learning the Mac's address.
 using var reverse = new TcpClient();
@@ -133,28 +141,33 @@ if (host.Type != PackageType.Handshake || host.Src != mac.Src || host.MachineNam
     throw new InvalidDataException("Mac host identity changed");
 Console.WriteLine("PASS  Windows initiated a connection to the Mac host");
 
+void ReceiveFile(AuthenticatedStream stream, PackageType expectedType, ClipboardPostAction action)
+{
+    stream.Write(new DATA {
+        Type = PackageType.Clipboard, Src = server, MachineName = "WINDOWS", PostAction = action
+    }.Bytes);
+    var response = new byte[64];
+    stream.ReadExactly(response);
+    var sender = new DATA(response);
+    if (sender.Type != expectedType || sender.Src != mac.Src || sender.MachineName != mac.MachineName)
+        throw new InvalidDataException("Unexpected source of the file");
+    stream.CompleteWriting();
+    var metadata = new byte[1024];
+    stream.ReadExactly(metadata);
+    var fields = Encoding.Unicode.GetString(metadata).TrimEnd('\0').Split('*');
+    if (fields[0] != "1048577" || !fields[1].EndsWith(@"\image-中文.bin", StringComparison.Ordinal))
+        throw new InvalidDataException($"Wrong file for {expectedType}: {fields[0]} bytes, {fields[1]}");
+    var received = new byte[1048577];
+    stream.ReadExactly(received);
+    if (received.Where((b, i) => b != (byte)i).Any() || stream.ReadByte() != -1)
+        throw new InvalidDataException("Incorrect file data or missing end marker");
+}
+
 using var pull = new TcpClient();
 await pull.ConnectAsync(IPAddress.Loopback, port + 2, timeout.Token);
 pull.ReceiveTimeout = 10000;
 using var incoming = AuthenticatedStream.Open(pull.Client, true, true);
-incoming.Write(new DATA {
-    Type = PackageType.Clipboard, Src = server, MachineName = "WINDOWS", PostAction = ClipboardPostAction.Desktop
-}.Bytes);
-var response = new byte[64];
-incoming.ReadExactly(response);
-var sender = new DATA(response);
-if (sender.Type != PackageType.Clipboard || sender.Src != mac.Src || sender.MachineName != mac.MachineName)
-    throw new InvalidDataException("Unexpected source of the dropped file");
-incoming.CompleteWriting();
-var metadata = new byte[1024];
-incoming.ReadExactly(metadata);
-var fields = Encoding.Unicode.GetString(metadata).TrimEnd('\0').Split('*');
-if (fields[0] != "1048577" || !fields[1].EndsWith(@"\image-中文.bin", StringComparison.Ordinal))
-    throw new InvalidDataException("Incorrect Windows file name or length");
-var received = new byte[1048577];
-incoming.ReadExactly(received);
-if (received.Where((b, i) => b != (byte)i).Any() || incoming.ReadByte() != -1)
-    throw new InvalidDataException("Incorrect file data or missing end marker");
+ReceiveFile(incoming, PackageType.Clipboard, ClipboardPostAction.Desktop);
 Console.WriteLine("PASS  Windows pulled a dropped file from the Mac and verified every byte");
 channel = outbound;
 void ExpectKey(int vk, bool released)
@@ -164,7 +177,12 @@ void ExpectKey(int vk, bool released)
     if (packet.Kd.wVk != vk || ((packet.Kd.dwFlags & 0x80) != 0) != released)
         throw new InvalidDataException($"Expected key {vk}, released={released}, got {packet.Kd.wVk}/{packet.Kd.dwFlags}");
 }
+DATA replacement;
+do { replacement = Read(); } while (replacement.Type != PackageType.Clipboard);
 ExpectKey(0xA2, true);
+using var pushed = AuthenticatedStream.Open(callback, false, true);
+ReceiveFile(pushed, PackageType.ClipboardPush, ClipboardPostAction.Other);
+Console.WriteLine("PASS  ClipboardPush serves the requested file across a later copy and a concurrent drop");
 
 // Windows sends on both sockets. Delay one copy until after a burst of
 // movement and a counter wrap. A key-up can get an earlier ID but reach

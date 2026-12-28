@@ -5,6 +5,50 @@ import XCTest
 
 @MainActor
 final class PasteboardTests: XCTestCase {
+    func testImageFileCopyTakesPriorityOverAnIconAndFilenameWithoutFinderMetadata() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let bitmap = try XCTUnwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 20, pixelsHigh: 12,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let image = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try image.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        for filesEnabled in [true, false] {
+            var copies: [ClipboardCopy] = []
+            let switched = expectation(description: "Finished copying the selected file")
+            let service = ClipboardManager(
+                board: board,
+                submit: { command in
+                    switch command {
+                    case .clipboard(.share(let copy?)): copies.append(copy)
+                    case .clipboard(.switched): switched.fulfill()
+                    default: break
+                    }
+                }, report: { XCTFail($0) })
+            service.start(ClipboardPolicy(files: filesEnabled))
+            defer { service.stop() }
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([url as NSURL]))
+            board.addTypes([.string, .tiff], owner: nil)
+            XCTAssertTrue(board.setString(url.lastPathComponent, forType: .string))
+            XCTAssertTrue(board.setData(try XCTUnwrap(bitmap.tiffRepresentation), forType: .tiff))
+            service.switched(to: .random())
+            await fulfillment(of: [switched], timeout: 3)
+            if filesEnabled {
+                guard case .file(let offer) = copies.first else { return XCTFail("Expected a file") }
+                XCTAssertTrue(offer.name.hasSuffix(url.lastPathComponent))
+                XCTAssertEqual(offer.length, image.count)
+            } else {
+                XCTAssertTrue(copies.isEmpty, "File sharing is off. Do not publish the filename or its icon.")
+            }
+        }
+    }
+
     func testTiffIsSharedAsPngAndANewerCopyTakesPrecedenceAtHandoff() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

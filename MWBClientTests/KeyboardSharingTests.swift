@@ -37,6 +37,10 @@ final class KeyboardSharingTests: XCTestCase {
                 [0xC1, 0xE2, 0xBF, 0xDD, 0xDC, 0xC2]
             ),
             (
+                KeyCodeMapper(layout: .us, source: abnt), [0x5E, 0x0A, 0x2C, 0x1E, 0x2A, 0x41],
+                [0xBF, 0xDC, 0xBA, 0xDB, 0xDD, 0x6E]
+            ),
+            (
                 KeyCodeMapper(layout: .us, source: KeyboardSource(layout: .abnt2)), [0x2C, 0x2A, 0x41],
                 [0xBF, 0xDC, 0x6E]
             ),
@@ -144,5 +148,58 @@ final class KeyboardSharingTests: XCTestCase {
         }
         XCTAssertEqual(events.map(\.type), Array(repeating: .flagsChanged, count: 4))
         XCTAssertEqual(events.map { $0.flags.contains(.maskAlphaShift) }, [true, true, false, false])
+    }
+
+    func testSwapUsesTheWindowsSideAndExtendedBitWithoutChangingLocalShortcuts() async {
+        let swap = KeyCodeMapper(swapOptionCommand: true)
+        var router = session()
+        router.mapping = swap
+        router.switchTo(pc.id)
+        for (code, flag): (UInt16, CGEventFlags) in [
+            (0x3A, .maskAlternate), (0x3D, .maskAlternate), (0x37, .maskCommand), (0x36, .maskCommand),
+        ] {
+            _ = router.physical(.key(.flagsChanged, code, flag))
+            _ = router.physical(.key(.flagsChanged, code, []))
+        }
+        XCTAssertEqual(router.physical(.key(.keyDown, 0x35, [.maskControl, .maskAlternate])), .consume)
+        XCTAssertEqual(router.physical(.key(.keyDown, 0x00, [])), .pass)
+        let keys = sent.withLock { $0 }
+        XCTAssertEqual(keys.map(\.vkCode), [0x5B, 0x5B, 0x5C, 0x5C, 0xA4, 0xA4, 0xA5, 0xA5])
+        XCTAssertEqual(keys.map(\.flags), [1, 129, 1, 129, 0, 128, 1, 129])
+
+        var events: [CGEvent] = []
+        let receiver = InputInjection { events.append($0) }
+        receiver.mapping = swap
+        receiver.key(KeyboardData(vkCode: 0x12, flags: 1))
+        receiver.mapping = KeyCodeMapper()
+        receiver.key(KeyboardData(vkCode: 0xA5, flags: 0x81))
+        receiver.key(KeyboardData(vkCode: 0x44))
+        XCTAssertEqual(events.map { $0.getIntegerValueField(.keyboardEventKeycode) }, [0x36, 0x36, 0x02])
+        XCTAssertTrue(events.first?.flags.contains(.maskCommand) == true)
+        XCTAssertEqual(events.last?.flags, [])
+    }
+
+    func testKeypadAndMainKeysRemainDistinctEvenWhenHeldTogether() async {
+        var events: [CGEvent] = []
+        let receiver = InputInjection { events.append($0) }
+        var router = session()
+        router.switchTo(pc.id)
+        let codes: [UInt16] = [0x24, 0x4C, 0x47, 0x52, 0x45, 0x4E, 0x43, 0x4B, 0x41, 0x1B]
+        for code in codes { _ = router.physical(.key(.keyDown, code, [])) }
+        let keys = sent.withLock { $0 }
+        XCTAssertEqual(keys.map(\.vkCode), [0x0D, 0x0D, 0x90, 0x60, 0x6B, 0x6D, 0x6A, 0x6F, 0x6E, 0xBD])
+        XCTAssertEqual(keys.map(\.flags), [0, 1, 1, 0, 0, 0, 0, 1, 0, 0])
+        for key in keys { receiver.key(key) }
+        receiver.reset()
+        let presses = events.filter { $0.type == .keyDown }
+        let releases = events.filter { $0.type == .keyUp }
+        XCTAssertEqual(presses.map { $0.getIntegerValueField(.keyboardEventKeycode) }, codes.map(Int64.init))
+        XCTAssertEqual(
+            releases.map { $0.getIntegerValueField(.keyboardEventKeycode) }.sorted(),
+            codes.sorted().map(Int64.init))
+        for event in events {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            XCTAssertEqual(event.flags.contains(.maskNumericPad), code != 0x24 && code != 0x1B)
+        }
     }
 }

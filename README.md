@@ -31,6 +31,8 @@ In **Screen Layout**, drag computers to swap slots, choose a single row or two r
 
 **Advanced → Keyboard** follows the active Mac input source by default. If Windows uses a different layout, choose **US (ANSI)** or **Brazilian (ABNT2)**. This controls the slash, backslash, brackets and keypad decimal in both directions.
 
+Enable **Swap Option and Command** to pair Command with Alt and Option with the Windows key in both directions. Local shortcuts stay the same. **Advanced → Mouse → Invert scrolling from Windows** reverses incoming vertical and horizontal scrolling.
+
 ## Clipboard and files
 
 - Enable **Share clipboard** on both sides. New text, RTF, HTML and images can be shared. Small content travels on the message connection. For larger content and files, switch to the receiving computer within 30 seconds of copying.

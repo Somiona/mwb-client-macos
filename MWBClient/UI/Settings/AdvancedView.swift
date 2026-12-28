@@ -16,6 +16,7 @@ struct AdvancedView: View {
                     Text("Disabled").tag(EasyMouse.disabled)
                 }
                 Toggle("Move mouse relatively", isOn: $settings.options.relative)
+                Toggle("Invert scrolling from Windows", isOn: $settings.options.input.invertRemoteScroll)
                 Toggle("Block mouse at screen corners", isOn: $settings.options.blockCorners)
                 Toggle("Hide cursor when controlling another computer", isOn: $settings.options.hideCursor)
                 Toggle("Draw a cursor for remote input", isOn: $settings.options.drawCursor)
@@ -27,11 +28,12 @@ struct AdvancedView: View {
                 }
             }
             Section("Keyboard") {
-                Picker("Windows keyboard layout", selection: $settings.options.keyboardLayout) {
+                Picker("Windows keyboard layout", selection: $settings.options.input.keyboardLayout) {
                     Text("Automatic (follow this Mac)").tag(nil as KeyboardLayout?)
                     Text("US (ANSI)").tag(KeyboardLayout.us as KeyboardLayout?)
                     Text("Brazilian (ABNT2)").tag(KeyboardLayout.abnt2 as KeyboardLayout?)
                 }
+                Toggle("Swap Option and Command", isOn: $settings.options.input.swapOptionCommand)
             }
             Section {
                 Picker("Control + Option", selection: $settings.options.shortcuts.functionKeys) {

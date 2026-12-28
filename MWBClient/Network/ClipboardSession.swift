@@ -7,13 +7,30 @@ struct DirectedOffer {
     var expires: ContinuousClock.Instant?
 
     var expired: Bool { expires.map { $0 <= .now } ?? false }
+}
 
-    func content(for peer: MachineID) -> ClipboardOffer? {
-        peer == recipient && !expired ? payload : nil
+enum ClipboardOperation {
+    case receive
+    case send(ClipboardOffer)
+}
+
+struct OutgoingClipboardRequest {
+    let peer: Machine
+    let action: ClipboardAction
+    let operation: ClipboardOperation
+
+    var push: Bool {
+        if case .send = operation { return true }
+        return false
     }
 }
 
 struct ClipboardSession {
+    struct Callback: Hashable {
+        let peer: MachineID
+        let action: ClipboardAction
+    }
+
     struct Connection {
         let socket: NWConnection
         let worker: Task<Void, Never>
@@ -27,16 +44,14 @@ struct ClipboardSession {
 
     var policy = ClipboardPolicy()
     var pending: (id: MachineID, expires: ContinuousClock.Instant)?
-    var waiting: [MachineID: (ClipboardAction, ContinuousClock.Instant)] = [:]
+    var waiting: [Callback: ContinuousClock.Instant] = [:]
     var copy: ClipboardOffer?
-    var drag: DirectedOffer?
-    var capture: DirectedOffer?
+    var directed: [ClipboardAction: DirectedOffer] = [:]
     var connections: [UUID: Connection] = [:]
 
     mutating func expire() {
-        if let drag, drag.expired { self.drag = nil }
-        if let capture, capture.expired { self.capture = nil }
-        waiting = waiting.filter { $0.value.1 > .now }
+        directed = directed.filter { !$0.value.expired }
+        waiting = waiting.filter { $0.value > .now }
     }
 
     mutating func reset() {
@@ -47,17 +62,29 @@ struct ClipboardSession {
     mutating func disconnected(_ id: MachineID) {
         for connection in connections.values where connection.peer == id { connection.cancel() }
         if pending?.id == id { pending = nil }
-        if drag?.recipient == id { drag = nil }
-        if capture?.recipient == id { capture = nil }
-        waiting[id] = nil
+        directed = directed.filter { $0.value.recipient != id }
+        waiting = waiting.filter { $0.key.peer != id }
     }
 
-    func offer(to peer: MachineID, action: ClipboardAction) -> ClipboardOffer? {
-        switch action {
-        case .paste: copy
-        case .desktop: drag?.content(for: peer)
-        case .capture: capture?.content(for: peer)
+    // A copy can serve multiple peers. Drops and captures belong to one request.
+    mutating func claim(_ action: ClipboardAction, for peer: MachineID) -> ClipboardOffer? {
+        if action == .paste { return copy }
+        guard let offer = directed[action], offer.recipient == peer, !offer.expired else { return nil }
+        directed[action] = nil
+        return offer.payload
+    }
+
+    mutating func accept(_ request: ClipboardRequest) throws -> ClipboardOperation {
+        let peer = request.peer.id
+        if request.push {
+            let callback = Callback(peer: peer, action: request.action)
+            guard let expires = waiting.removeValue(forKey: callback), expires > .now else {
+                throw WireError.invalidTransfer
+            }
+            return .receive
         }
+        guard let offer = claim(request.action, for: peer) else { throw WireError.invalidTransfer }
+        return .send(offer)
     }
 }
 
@@ -91,14 +118,15 @@ extension NetworkManager {
             }
         case .drag(let file, let target):
             guard transfers.policy.permits(.file), link(to: target) != nil else { return }
-            transfers.drag = DirectedOffer(payload: .file(file), recipient: target)
+            transfers.directed[.desktop] = DirectedOffer(payload: .file(file), recipient: target)
             send(MWBPacket(.clipboardDragDrop))
             send(MWBPacket(.clipboardDragDropOperation, to: target))
         case .released:
-            transfers.drag?.expires = .now + .seconds(30)
+            transfers.directed[.desktop]?.expires = .now + .seconds(30)
         case .cancelDrag:
-            if let target = transfers.drag?.recipient { send(MWBPacket(.clipboardDragDropEnd, to: target)) }
-            transfers.drag = nil
+            if let drag = transfers.directed.removeValue(forKey: .desktop) {
+                send(MWBPacket(.clipboardDragDropEnd, to: drag.recipient))
+            }
         case .drop(let source):
             if transfers.policy.permits(.file) { request(from: source, action: .desktop) }
         case .capture(let png, let target):
@@ -108,7 +136,7 @@ extension NetworkManager {
                 return
             }
             // PowerToys opens a received capture as a file in Paint.
-            transfers.capture = DirectedOffer(
+            transfers.directed[.capture] = DirectedOffer(
                 payload: .memory(png, name: "C:\\MWB\\Screenshot.png"), recipient: target,
                 expires: .now + .seconds(30))
             send(MWBPacket(.clipboardCapture, to: target))
@@ -125,11 +153,11 @@ extension NetworkManager {
         case .clipboardCapture where transfers.policy.images: request(from: peer.id, action: .capture)
         case .clipboardAsk where packet.des == local.id:
             guard let action = ClipboardAction(rawValue: packet.dataUInt32(at: 0)),
-                let route = link(to: peer.id), transfers.offer(to: peer.id, action: action) != nil
+                let route = link(to: peer.id), let offer = transfers.claim(action, for: peer.id)
             else { return }
             startTransfer(
                 .dial(route.address, port: config.remotePort, channel: .clipboard),
-                request: ClipboardRequest(peer: peer, push: true, action: action))
+                request: OutgoingClipboardRequest(peer: peer, action: action, operation: .send(offer)))
         default: break
         }
     }
@@ -146,16 +174,16 @@ extension NetworkManager {
         if route.role == .client {
             startTransfer(
                 .dial(route.address, port: config.remotePort, channel: .clipboard),
-                request: ClipboardRequest(peer: route.peer, push: false, action: action))
+                request: OutgoingClipboardRequest(peer: route.peer, action: action, operation: .receive))
         } else {
-            transfers.waiting[source] = (action, .now + .seconds(30))
+            transfers.waiting[.init(peer: source, action: action)] = .now + .seconds(30)
             var ask = local.announce(.clipboardAsk, to: source)
             ask.setDataUInt32(action.rawValue, at: 0)
             send(ask)
         }
     }
 
-    func startTransfer(_ socket: NWConnection, request: ClipboardRequest?) {
+    func startTransfer(_ socket: NWConnection, request: OutgoingClipboardRequest?) {
         guard transfers.policy.enabled else {
             socket.cancel()
             return
@@ -175,7 +203,7 @@ extension NetworkManager {
         transfers.connections[id] = .init(socket: socket, worker: worker, peer: request?.peer.id ?? .none)
     }
 
-    private func transfer(_ socket: NWConnection, _ request: ClipboardRequest?, id: UUID) async throws {
+    private func transfer(_ socket: NWConnection, _ request: OutgoingClipboardRequest?, id: UUID) async throws {
         try Task.checkCancellation()
         let role: Role = request == nil ? .server : .client
         let stream = try await AuthenticatedStream.open(socket, role: role, channel: .clipboard, key: config.key)
@@ -190,25 +218,15 @@ extension NetworkManager {
         guard let route = link(to: peer.id), route.peer == peer, request == nil || request?.peer == peer
         else { throw WireError.identity }
         transfers.connections[id]?.peer = peer.id
-        if role == .server && info.push {
-            guard let (action, expires) = transfers.waiting.removeValue(forKey: peer.id),
-                action == info.action, expires > .now
-            else { throw WireError.invalidTransfer }
-        }
+        let operation = try request?.operation ?? transfers.accept(info)
+        deadline.cancel()
         let reporter = TransferReporter(id: id, peer: peer.name) { [self] in emit(.transfer($0)) }
-        let sending = role == .client ? info.push : !info.push
-        if sending {
-            guard let offer = transfers.offer(to: peer.id, action: info.action) else {
-                throw WireError.invalidTransfer
-            }
-            deadline.cancel()
+        switch operation {
+        case .send(let offer):
             try await offer.send(to: stream, reporter: reporter)
-            if info.action == .desktop { transfers.drag = nil }
-            if info.action == .capture { transfers.capture = nil }
             if case .file = offer { emit(.transfer(.sent(id))) }
-        } else {
+        case .receive:
             let receiver = ClipboardReceiver(policy: transfers.policy, inbox: config.inbox)
-            deadline.cancel()
             let content = try await receiver.receive(stream, action: info.action, reporter: reporter)
             if case .file(let url) = content { emit(.transfer(.received(id, url))) }
             if !Task.isCancelled && link(to: peer.id) != nil {

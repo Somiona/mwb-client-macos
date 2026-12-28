@@ -47,7 +47,7 @@ struct Preferences: Codable, Equatable {
     var reverseDNS = false
     var mappings = ""
     var relative = true
-    var keyboardLayout: KeyboardLayout?
+    private var savedInput: InputOptions?
     var blockCorners = false
     var hideCursor = true
     var drawCursor = false
@@ -59,6 +59,11 @@ struct Preferences: Codable, Equatable {
 
     var local: Machine { Machine(id: MachineID(rawValue: id), name: name) }
 
+    var input: InputOptions {
+        get { savedInput ?? InputOptions() }
+        set { savedInput = newValue }
+    }
+
     var layout: Layout {
         get { (lastMode == .join ? targetLayout : hostLayout) ?? Layout([name]) }
         set {
@@ -69,6 +74,12 @@ struct Preferences: Codable, Equatable {
     var network: NetworkPolicy {
         NetworkPolicy(sameSubnet: sameSubnet, reverseDNS: reverseDNS, mappings: mappings)
     }
+}
+
+struct InputOptions: Codable, Equatable {
+    var keyboardLayout: KeyboardLayout?
+    var swapOptionCommand = false
+    var invertRemoteScroll = false
 }
 
 struct Shortcuts: Codable, Equatable {

@@ -51,11 +51,17 @@ import Foundation
                 else {
                     throw WireError.invalidTransfer
                 }
-                node.submit(.clipboard(.drag(try FileOffer(url), peer.id)))
+                let file = try FileOffer(url)
+                node.submit(.clipboard(.drag(file, peer.id)))
                 node.submit(.clipboard(.released))
-            case .transfer(.sent):
+                node.submit(.clipboard(.share(.file(file))))
+            case .transfer(.sent) where !transferred:
                 guard let peer else { throw WireError.closed }
                 transferred = true
+                // The drop finished while Windows is still opening the separate clipboard connection.
+                let next = config.inbox.appendingPathComponent("next.txt")
+                try Data("A later copy".utf8).write(to: next)
+                node.submit(.clipboard(.share(.file(try FileOffer(next)))))
                 node.submit(.send(keyboard.key(0x3B)!.release.packet(to: peer.id)))
             case .failure(let message):
                 print(message)

@@ -74,11 +74,13 @@ final class ClipboardManager {
         defer { if publication == nil { finishSwitch() } }
         submit(.clipboard(.share(nil)))
         if board.availableType(from: [.fileURL]) != nil {
-            let files =
-                board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
-            if policy.files, let files, files.count == 1 {
-                publish(count) { .file(try FileOffer(files[0])) }
-            }
+            // A filename or icon can accompany the URL even outside Finder.
+            guard policy.files,
+                let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+                    as? [URL],
+                files.count == 1
+            else { return }
+            publish(count) { .file(try FileOffer(files[0])) }
             return
         }
         if board.availableType(from: [.string, .rtf, .html]) != nil {

@@ -114,6 +114,7 @@ struct KeyCodeMapper: Sendable {
         0xE2: 0x0A,  // ISO section
         0x6E: 0x41, 0x6A: 0x43, 0x6B: 0x45, 0x6F: 0x4B, 0x6D: 0x4E,
         // Numpad
+        0x90: 0x47,  // VK_NUMLOCK -> keypad Clear
         0x60: 0x52,  // VK_NUMPAD0
         0x61: 0x53,  // VK_NUMPAD1
         0x62: 0x54,  // VK_NUMPAD2
@@ -130,26 +131,33 @@ struct KeyCodeMapper: Sendable {
     private let toMac: [UInt16: UInt16]
     private let toWindows: [UInt16: UInt16]
 
-    init(layout: KeyboardLayout? = nil, source: KeyboardSource = KeyboardSource()) {
+    init(layout: KeyboardLayout? = nil, source: KeyboardSource = KeyboardSource(), swapOptionCommand: Bool = false)
+    {
         var incoming = Self.standard
         var outgoing = Self.reverse
+        func map(_ vk: UInt16, to code: UInt16) {
+            incoming[vk] = code
+            outgoing[code] = vk
+        }
+        if swapOptionCommand {
+            map(0x5B, to: 0x3A)
+            map(0x5C, to: 0x3D)
+            map(0xA4, to: 0x37)
+            map(0xA5, to: 0x36)
+        }
         // The dedicated Brazilian VKs are unambiguous even on a US Mac.
         let slash = source.punctuation["/"] ?? 0x2C
         incoming[0xC1] = slash
         incoming[0xC2] = 0x41
-        if (layout ?? source.layout) == .abnt2 {
+        let abnt = (layout ?? source.layout) == .abnt2
+        if abnt || source.layout == .abnt2 {
             // Apple's ABNT2 and Brazilian Pro place these symbols on different keys.
-            let symbols: [(UInt16, UInt16)] = [
-                (0xBF, source.punctuation[";"] ?? 0x29),
-                (0xDD, source.punctuation["["] ?? 0x21),
-                (0xDC, source.punctuation["]"] ?? 0x1E),
-                (0xE2, source.punctuation["\\"] ?? 0x2A),
-                (0xC1, slash), (0xC2, 0x41),
-            ]
-            for (vk, code) in symbols {
-                incoming[vk] = code
-                outgoing[code] = vk
-            }
+            map(abnt ? 0xBF : 0xBA, to: source.punctuation[";"] ?? 0x29)
+            map(abnt ? 0xDD : 0xDB, to: source.punctuation["["] ?? 0x21)
+            map(abnt ? 0xDC : 0xDD, to: source.punctuation["]"] ?? 0x1E)
+            map(abnt ? 0xE2 : 0xDC, to: source.punctuation["\\"] ?? 0x2A)
+            map(abnt ? 0xC1 : 0xBF, to: slash)
+            map(abnt ? 0xC2 : 0x6E, to: 0x41)
         }
         toMac = incoming
         toWindows = outgoing
@@ -162,9 +170,12 @@ struct KeyCodeMapper: Sendable {
 
     func key(_ code: UInt16) -> KeyboardData? {
         guard let vk = code == 0x4C ? UInt16(0x0D) : toWindows[code] else { return nil }
-        let extended = [
-            0x3E, 0x3D, 0x36, 0x37, 0x4C, 0x4B, 0x72, 0x73, 0x74, 0x75, 0x77, 0x79, 0x7B, 0x7C, 0x7D, 0x7E,
-        ].contains(code)
+        let extended =
+            switch vk {
+            case 0x0D: code == 0x4C
+            case 0x21...0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x6F, 0x90, 0xA3, 0xA5: true
+            default: false
+            }
         return KeyboardData(vkCode: vk, flags: extended ? LLKHFFlag.extended.rawValue : 0)
     }
 }
@@ -173,6 +184,7 @@ struct KeyCodeMapper: Sendable {
 struct WindowsKey: Hashable, Sendable {
     let vk: UInt16
     let keypadEnter: Bool
+    var isKeypad: Bool { keypadEnter || (0x60...0x6F).contains(vk) || vk == 0x90 || vk == 0xC2 }
 
     init(_ key: KeyboardData) {
         keypadEnter = key.vkCode == 0x0D && key.isExtended

@@ -7,7 +7,7 @@ final class InputController {
     private let submit: @Sendable (NodeCommand) -> Void
     private let switched: (MachineID) -> Void
     private let router: OSAllocatedUnfairLock<InputRouter>
-    private let injection = InputInjection()
+    private let injection: InputInjection
     private let cursor = CursorCapture()
     private let drag: DragDropManager
     private lazy var capture = InputCapture { [weak self, router] sample in
@@ -27,11 +27,12 @@ final class InputController {
 
     init(
         settings: SettingsStore, submit: @escaping @Sendable (NodeCommand) -> Void,
-        switched: @escaping (MachineID) -> Void
+        switched: @escaping (MachineID) -> Void, injection: InputInjection = InputInjection()
     ) {
         self.settings = settings
         self.submit = submit
         self.switched = switched
+        self.injection = injection
         router = OSAllocatedUnfairLock(
             initialState: InputRouter(options: settings.options, desktop: desktop, submit: submit))
         drag = DragDropManager(submit: submit, onNativeDrop: cursor.enterPanel)
@@ -42,7 +43,9 @@ final class InputController {
     }
 
     @objc private func refreshKeyboard() {
-        let mapping = KeyCodeMapper(layout: options.keyboardLayout, source: .current())
+        let input = options.input
+        let mapping = KeyCodeMapper(
+            layout: input.keyboardLayout, source: .current(), swapOptionCommand: input.swapOptionCommand)
         injection.mapping = mapping
         router.withLock { $0.mapping = mapping }
     }
@@ -55,7 +58,12 @@ final class InputController {
 
     func preferencesChanged(from old: Preferences, to new: Preferences) {
         router.withLock { $0.configure(new) }
-        if old.keyboardLayout != new.keyboardLayout { refreshKeyboard() }
+        if old.input.keyboardLayout != new.input.keyboardLayout
+            || old.input.swapOptionCommand != new.input.swapOptionCommand
+        {
+            refreshKeyboard()
+        }
+        injection.invertScroll = new.input.invertRemoteScroll
         flush()
         if old.blockFullscreen != new.blockFullscreen || old.fullscreenExceptions != new.fullscreenExceptions {
             refreshFullscreen()
@@ -64,6 +72,7 @@ final class InputController {
 
     func start() -> Bool {
         refreshKeyboard()
+        injection.invertScroll = options.input.invertRemoteScroll
         let capsLock = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
         router.withLock { $0.capsLock = capsLock }
         injection.capsLock = capsLock
@@ -91,6 +100,12 @@ final class InputController {
         controller = nil
         injection.reset()
         drag.reset()
+    }
+
+    private func takeControl(from id: MachineID) {
+        guard controller != id else { return }
+        if controller != nil { releaseIncoming() }
+        controller = id
     }
 
     func switchTo(_ target: MachineID, at point: CGPoint = .center) {
@@ -178,15 +193,17 @@ final class InputController {
         switch packet.packageType {
         case .keyboard:
             let key = KeyboardData(from: packet)
-            controller = peer.id
-            if !key.isKeyUp, let scalar = UnicodeScalar(key.vkCode), String(scalar) == options.shortcuts.lock,
-                injection.lockModifiersHeld
-            {
+            if key.isKeyUp {
+                if peer.id == controller { injection.key(key) }
+                return
+            }
+            takeControl(from: peer.id)
+            if key.vkCode == options.shortcuts.lock.utf16.first, injection.lockModifiersHeld {
                 injection.reset()
                 lockScreen()
             } else {
                 injection.key(key)
-                if key.vkCode == 0x14 && !key.isKeyUp {
+                if key.vkCode == 0x14 {
                     let enabled = injection.capsLock
                     router.withLock { $0.capsLock = enabled }
                 }
@@ -197,9 +214,10 @@ final class InputController {
                 return !state.actions.isEmpty
             }
             if pending { flush() }
-            controller = peer.id
             let data = MouseData(from: packet)
             guard let action = PointerAction(data, at: injection.position, desktop: desktop) else { return }
+            if case .button(_, false) = action, let controller, controller != peer.id { return }
+            takeControl(from: peer.id)
             injection.perform(action, draw: options.drawCursor)
             switch action {
             case .button(0, true): drag.press(incoming: true)
@@ -227,8 +245,8 @@ final class InputController {
             let flags = CGEventSource.flagsState(.combinedSessionState)
             router.withLock { $0.nextMachine(data, from: peer, flags: flags) }
             flush()
-        case .hideMouse:
-            drag.leaveScreen { [weak self] in self?.hideMouse() }
+        case .hideMouse where peer.id == controller:
+            drag.leaveScreen { [weak self] in self?.hideMouse(from: peer.id) }
         case .explorerDragDrop where options.clipboard.permits(.file): drag.inspect(for: packet.src)
         case .clipboardDragDrop where options.clipboard.permits(.file):
             router.withLock { $0.offered(from: peer.id) }
@@ -239,7 +257,10 @@ final class InputController {
         }
     }
 
-    private func hideMouse() {
+    private func hideMouse(from peer: MachineID) {
+        // File inspection may have deferred this release past a change of controller.
+        guard peer == controller else { return }
+        controller = nil
         injection.reset()
         drag.release()
         if options.hideCursor && !router.withLock({ $0.route.remote }) {

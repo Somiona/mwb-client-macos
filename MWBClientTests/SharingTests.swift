@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -16,7 +17,7 @@ final class SharingTests: XCTestCase {
         mac.target.securityKey = windowsKey
 
         func share(_ mode: PairingMode, with peerKey: String, expectedLayout: Layout? = nil) async throws {
-            let port = UInt16.random(in: 30000...47000)
+            let port = try loopbackPort()
             var config = mac.prepare(mode)
             config.loopbackOnly = true
             config.port = port
@@ -281,7 +282,7 @@ final class SharingTests: XCTestCase {
     }
 
     func testWrongKeyNeverBecomesAConnectedMachine() async throws {
-        let (host, guest) = nodes(guestKey: "Wrong-key-123456")
+        let (host, guest) = try nodes(guestKey: "Wrong-key-123456")
         try await host.start()
         try await host.waitForListener()
         try await guest.start()
@@ -298,9 +299,9 @@ final class SharingTests: XCTestCase {
     }
 
     func testSingleTargetThenAllFourMachines() async throws {
-        let port = UInt16.random(in: 30000...47000)
         let key = MWBCrypto.generateKey()
         let machines = ["Mac", "Office", "Study", "Laptop"].map { Machine(id: .random(), name: $0) }
+        let port = try loopbackPort(computers: machines.count)
         let nodes = machines.enumerated().map { index, machine in
             let config = NodeConfiguration(
                 local: machine, key: key, seed: index == 0 ? "" : "127.0.0.1",
@@ -396,8 +397,8 @@ final class SharingTests: XCTestCase {
     private let hostID = MachineID(rawValue: 30567)
     private let guestID = MachineID(rawValue: 84401)
 
-    private func nodes(guestKey: String? = nil) -> (NetworkManager, NetworkManager) {
-        let base = UInt16.random(in: 30000...48000)
+    private func nodes(guestKey: String? = nil) throws -> (NetworkManager, NetworkManager) {
+        let base = try loopbackPort()
         let key = MWBCrypto.generateKey()
         func node(_ machine: Machine, host: Bool) -> NetworkManager {
             let config = NodeConfiguration(
@@ -414,7 +415,7 @@ final class SharingTests: XCTestCase {
     }
 
     private func withPair(_ run: (NetworkManager, NetworkManager) async throws -> Void) async throws {
-        let (host, guest) = nodes()
+        let (host, guest) = try nodes()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { [folder] in
             await guest.stop()
@@ -428,6 +429,36 @@ final class SharingTests: XCTestCase {
         try await guest.waitForPeers(1)
         try await run(host, guest)
     }
+}
+
+// Each test computer needs adjacent clipboard and message ports on loopback.
+private func loopbackPort(computers: Int = 2) throws -> UInt16 {
+    let width = 2 * computers
+    let candidates = stride(from: 30000, to: 48000, by: width)
+    var local = sockaddr_in()
+    local.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    local.sin_family = sa_family_t(AF_INET)
+    local.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+    blocks: for base in candidates.shuffled() {
+        var sockets: [Int32] = []
+        defer { for fd in sockets { close(fd) } }
+        for port in base..<(base + width) {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno)!) }
+            sockets.append(fd)
+            local.sin_port = UInt16(port).bigEndian
+            let result = withUnsafePointer(to: &local) { address in
+                address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if result == 0 { continue }
+            if errno == EADDRINUSE { continue blocks }
+            throw POSIXError(POSIXErrorCode(rawValue: errno)!)
+        }
+        return UInt16(base)
+    }
+    throw POSIXError(.EADDRINUSE)
 }
 
 private enum SessionFailure: Error {
