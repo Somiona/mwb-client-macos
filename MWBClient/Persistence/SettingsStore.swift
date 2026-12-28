@@ -46,7 +46,7 @@ struct Preferences: Codable, Equatable {
     var sameSubnet = false
     var reverseDNS = false
     var mappings = ""
-    var relative = false
+    var relative = true
     var blockCorners = false
     var hideCursor = true
     var drawCursor = false

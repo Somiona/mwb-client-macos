@@ -17,7 +17,7 @@ settings:
     PRODUCT_BUNDLE_IDENTIFIER: com.mwb.client
     INFOPLIST_FILE: MWBClient/App/Info.plist
     MARKETING_VERSION: "b1.1.1"
-    CURRENT_PROJECT_VERSION: "7"
+    CURRENT_PROJECT_VERSION: "8"
 
 targets:
   MWBClient:

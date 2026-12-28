@@ -30,12 +30,14 @@ final class HandoffTests: XCTestCase {
 
     private func pointer(
         _ type: CGEventType, at point: CGPoint, dx: Int64 = 0, dy: Int64 = 0,
-        stamp: UInt64? = nil
+        stamp: UInt64? = nil, cursorDelta: CGPoint? = nil
     ) -> CapturedInput {
         let event = CGEvent(
             mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)!
-        event.setIntegerValueField(.mouseEventDeltaX, value: dx)
-        event.setIntegerValueField(.mouseEventDeltaY, value: dy)
+        event.setIntegerValueField(.mouseEventDeltaX, value: cursorDelta.map { Int64($0.x) } ?? dx)
+        event.setIntegerValueField(.mouseEventDeltaY, value: cursorDelta.map { Int64($0.y) } ?? dy)
+        event.setIntegerValueField(.eventUnacceleratedPointerMovementX, value: dx)
+        event.setIntegerValueField(.eventUnacceleratedPointerMovementY, value: dy)
         if let stamp { event.timestamp = stamp }
         return CapturedInput(type, event)
     }
@@ -332,13 +334,65 @@ final class HandoffTests: XCTestCase {
         XCTAssertEqual(session.physical(pointer(.mouseMoved, at: .init(x: 300, y: 300))), .pass)
     }
 
+    func testRelativeMotionSendsOnlyDeviceTravelWhenTheMacCursorIsRepositioned() {
+        var session = session(relative: true)
+        _ = session.physical(pointer(.mouseMoved, at: edge))
+        let center = desktop.parkingPoint(near: edge)
+        let warp = CGPoint(x: center.x - edge.x + 4, y: center.y - edge.y + 2)
+        _ = session.physical(pointer(.mouseMoved, at: center, dx: 4, dy: 2, cursorDelta: warp))
+        _ = session.physical(pointer(.mouseMoved, at: center, cursorDelta: CGPoint(x: -4, y: -2)))
+        _ = session.physical(pointer(.leftMouseDown, at: center))
+        _ = session.physical(pointer(.leftMouseDragged, at: center, dx: 9, dy: -3, cursorDelta: .zero))
+        _ = session.physical(pointer(.leftMouseUp, at: center))
+        XCTAssertEqual(
+            forwarded.compactMap(\.wmMessage), [.mouseMove, .mouseMove, .lButtonDown, .mouseMove, .lButtonUp])
+        XCTAssertEqual(
+            forwarded.filter { $0.wmMessage == .mouseMove }.compactMap(\.relativeDelta),
+            [CGPoint(x: 4, y: 2), CGPoint(x: 9, y: -3)])
+    }
+
+    func testAnEarlyReturnRequestCannotBounceControlBetweenMachines() {
+        var session = session(relative: true)
+        let start = ContinuousClock.Instant.now
+        _ = session.physical(pointer(.mouseMoved, at: edge), now: start)
+        let local = session.options.local.id
+        let back = MouseData(x: 65466, y: 31200, wheelDelta: Int32(bitPattern: local.rawValue))
+        _ = session.physical(pointer(.mouseMoved, at: edge, dx: -1), now: start + .milliseconds(6))
+        session.nextMachine(back, from: windows, flags: [], now: start + .milliseconds(12))
+        XCTAssertEqual(
+            session.physical(pointer(.mouseMoved, at: edge, dx: -2), now: start + .milliseconds(95)), .consume)
+        session.nextMachine(back, from: windows, flags: [], now: start + .milliseconds(112))
+        XCTAssertEqual(session.physical(pointer(.mouseMoved, at: edge), now: start + .milliseconds(113)), .pass)
+        XCTAssertEqual(forwarded.compactMap(\.relativeDelta).map(\.x), [-1, -2])
+    }
+
+    func testSlidingAlongTheEntryEdgeKeepsControlOnWindowsUntilTheMouseTurnsBack() {
+        let layout = Layout(["Mac", "PC"], oneRow: false, wrap: true)
+        var session = session(layout, relative: true)
+        let start = ContinuousClock.Instant.now
+        _ = session.physical(pointer(.mouseMoved, at: edge), now: start)
+        let local = session.options.local.id
+        let back = MouseData(x: 65466, y: 31000, wheelDelta: Int32(bitPattern: local.rawValue))
+        for step in 1...3 {
+            let time = start + .milliseconds(125 * step)
+            XCTAssertEqual(session.physical(pointer(.mouseMoved, at: edge, dy: 5), now: time), .consume)
+            session.nextMachine(back, from: windows, flags: [], now: time + .milliseconds(1))
+        }
+        XCTAssertEqual(
+            session.physical(pointer(.mouseMoved, at: edge, dx: -2), now: start + .milliseconds(500)), .consume)
+        session.nextMachine(back, from: windows, flags: [], now: start + .milliseconds(510))
+        XCTAssertEqual(session.physical(pointer(.mouseMoved, at: edge), now: start + .milliseconds(511)), .pass)
+        XCTAssertEqual(forwarded.compactMap(\.relativeDelta).map(\.y), [5, 5, 5, 0])
+    }
+
     func testNextMachineUsesTheRequestedSideOfAWrappedDesktopWithGaps() throws {
         for (x, y, screen) in [(65412, 61000, desktop.displays[0]), (71, 300, desktop.displays[2])] {
             var session = session(Layout(["Mac", "PC"], wrap: true), relative: true)
-            session.switchTo(windows.id)
+            let start = ContinuousClock.Instant.now
+            session.switchTo(windows.id, now: start)
             let local = session.options.local.id
             let request = MouseData(x: Int32(x), y: Int32(y), wheelDelta: Int32(bitPattern: local.rawValue))
-            session.nextMachine(request, from: windows, flags: [])
+            session.nextMachine(request, from: windows, flags: [], now: start + .milliseconds(150))
             let point = try XCTUnwrap(
                 session.takeActions().compactMap { action -> CGPoint? in
                     if case .land(let point) = action { return point }

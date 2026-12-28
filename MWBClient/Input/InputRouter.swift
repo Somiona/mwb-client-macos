@@ -132,13 +132,13 @@ struct InputRouter: Sendable {
 
     mutating func inspected(_ file: FileOffer?, for target: MachineID, now: ContinuousClock.Instant = .now) -> Bool
     {
-        guard case .inspecting(target, let point, let departure, _) = press else { return false }
+        guard case .inspecting(target, let point, let departure, let edge) = press else { return false }
         guard let file, options.clipboard.permits(.file) else {
             press = .localOnly
             return false
         }
         press = .file(file)
-        switchTo(target, at: point, departure: departure, now: now)
+        switchTo(target, at: point, departure: departure, edge: edge, now: now)
         return true
     }
 
@@ -146,12 +146,13 @@ struct InputRouter: Sendable {
         if case .remote(source, _) = press { press = .remote(source, offered: true) }
     }
 
-    mutating func nextMachine(_ data: MouseData, from peer: Machine, flags: CGEventFlags) {
-        guard route.destination == peer.id, allowsSwitch(flags) else { return }
-        let target = MachineID(rawValue: UInt32(bitPattern: data.wheelDelta))
-        let point = data.location.clamped
-        let edge = target == local ? route.returnEdge(from: peer, at: point) : nil
-        switchTo(target, at: point, edge: edge)
+    mutating func nextMachine(
+        _ data: MouseData, from peer: Machine, flags: CGEventFlags, now: ContinuousClock.Instant = .now
+    ) {
+        guard options.relative, allowsSwitch(flags),
+            let next = route.crossing(requestedBy: peer, data: data, now: now)
+        else { return }
+        switchTo(next.id, at: next.point, edge: next.edge, now: now)
     }
 
     // Order the drag notification before HideMouse, the first move and any
@@ -207,7 +208,7 @@ struct InputRouter: Sendable {
         if wasRemote { submit(.send(MWBPacket(.hideMouse, to: previous))) }
         // Committing the destination also transfers input ownership. Cursor
         // placement is a one-way notification to AppKit, never a gate on input.
-        route.select(target, at: point, now: now)
+        route.select(target, at: point, crossing: edge, now: now)
         if wasRemote != route.remote {
             // If AppKit fell behind, apply only the final cursor placement.
             // Drag, key and clipboard operations keep their original order.
@@ -406,18 +407,21 @@ struct InputRouter: Sendable {
         if let anchor, sample.position != anchor, !actions.contains(where: \.controlsCursor) {
             actions.append(.recenter(anchor))
         }
-        if !options.relative {
-            route.track(sample.position, delta: sample.delta)
-            if allowsSwitch(sample.flags),
-                let next = route.crossing(at: sample.position, blockCorners: options.blockCorners, now: now)
-            {
-                switchTo(next.id, at: next.point, edge: next.edge, now: now)
-                // The crossing move belongs to the old target. The next event
-                // is routed solely by the new destination, even on a local return.
-                return .consume
+        if options.relative {
+            if sample.deviceDelta != .zero {
+                route.trackRelative(sample.deviceDelta)
+                forward(.mouseMove, delta: sample.deviceDelta)
             }
+            return .consume
         }
-        forward(.mouseMove, delta: sample.delta)
+        route.track(sample.position, delta: sample.delta)
+        if allowsSwitch(sample.flags),
+            let next = route.crossing(at: sample.position, blockCorners: options.blockCorners, now: now)
+        {
+            switchTo(next.id, at: next.point, edge: next.edge, now: now)
+        } else {
+            forward(.mouseMove)
+        }
         return .consume
     }
 

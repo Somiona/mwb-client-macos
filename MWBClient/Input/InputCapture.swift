@@ -25,7 +25,8 @@ enum CapturedInput: Sendable {
 struct PointerSample: Sendable {
     let type: CGEventType
     let position: CGPoint
-    let delta: CGPoint
+    private(set) var delta = CGPoint.zero
+    private(set) var deviceDelta = CGPoint.zero
     let flags: CGEventFlags
     let message: WMMouseMessage
     let wheel: Int32
@@ -39,6 +40,11 @@ struct PointerSample: Sendable {
             delta = CGPoint(
                 x: Int(event.getIntegerValueField(.mouseEventDeltaX)),
                 y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
+            // The next cursor delta can include a warp to the parking point.
+            // The device fields contain only the movement made by the user.
+            deviceDelta = CGPoint(
+                x: Int(event.getIntegerValueField(.eventUnacceleratedPointerMovementX)),
+                y: Int(event.getIntegerValueField(.eventUnacceleratedPointerMovementY)))
             message = .mouseMove
             wheel = 0
             return
@@ -54,7 +60,6 @@ struct PointerSample: Sendable {
             } else {
                 message = down ? .xButtonDown : .xButtonUp
                 wheel = number == 3 ? 1 : 2
-                delta = .zero
                 return
             }
         case .scrollWheel:
@@ -63,11 +68,9 @@ struct PointerSample: Sendable {
             let sideways = abs(horizontal) > abs(vertical)
             message = sideways ? .mouseHWheel : .mouseWheel
             wheel = Int32(clamping: (sideways ? -horizontal : vertical) * 120)
-            delta = .zero
             return
         default: preconditionFailure("Unsupported pointer event")
         }
-        delta = .zero
         wheel = 0
     }
 }
