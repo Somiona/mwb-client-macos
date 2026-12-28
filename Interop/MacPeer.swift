@@ -48,7 +48,7 @@ import Foundation
                 else {
                     throw WireError.invalidTransfer
                 }
-                node.submit(.clipboard(.drag(url, peer.id)))
+                node.submit(.clipboard(.drag(try FileOffer(url), peer.id)))
                 node.submit(.clipboard(.released))
             case .transfer(.sent):
                 guard let peer else { throw WireError.closed }

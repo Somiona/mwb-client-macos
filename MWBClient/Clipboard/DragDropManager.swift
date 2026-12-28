@@ -4,32 +4,27 @@ import AppKit
 final class DragDropManager {
     private let submit: (NodeCommand) -> Void
     private var captureTarget: MachineID?
-    private var source: MachineID?
-    private var destination: MachineID?
+    private var incomingPress = false
+    private var offeredFile = false
+    private var validation: Task<Void, Never>?
     private var file: URL?
     private var provider: MachineID?
     private var dropping: MachineID?
     private var afterInspection: (() -> Void)?
+    private var decide: ((FileOffer?) -> Bool)?
     private var cleanup: Task<Void, Never>?
+    var onDropVisibilityChanged: ((Bool) -> Void)?
+    private let panel: CursorPanel
 
-    init(submit: @escaping (NodeCommand) -> Void) {
+    init(submit: @escaping (NodeCommand) -> Void, onNativeDrop: @escaping () -> Void) {
         self.submit = submit
-    }
-
-    private lazy var panel: NSPanel = {
-        let panel = NSPanel(
-            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.backgroundColor = .black.withAlphaComponent(0.01)
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         let dropView = FileDropView()
+        panel = CursorPanel(
+            view: dropView, side: 64, level: NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1))
         dropView.registerForDraggedTypes([.fileURL])
         dropView.accept = { [weak self] url in self?.capture(url) ?? false }
-        panel.contentView = dropView
-        return panel
-    }()
+        dropView.dropped = onNativeDrop
+    }
 
     private lazy var indicator: NSPanel = {
         let panel = NSPanel(
@@ -44,74 +39,61 @@ final class DragDropManager {
         return panel
     }()
 
-    func press(on machine: MachineID) {
+    func press(incoming: Bool = false) {
         cancel()
-        source = machine
+        incomingPress = incoming
     }
 
-    func crossing(to target: MachineID, local: MachineID) {
-        guard let source else { return }
-        if target == source {
-            stopCapture()
-            if file != nil { panel.orderOut(nil) }
-            submit(.clipboard(.cancelDrag))
-            hideDrop()
-            destination = nil
-        } else if source == local {
-            inspect(for: target)
-        } else if let provider {
-            if let destination, destination != local {
-                submit(.send(MWBPacket(.clipboardDragDropEnd, to: destination)))
-            }
-            hideDrop()
-            if target == local {
-                beginDrop(from: provider)
-            } else {
-                submit(.send(MWBPacket(.clipboardDragDropOperation, to: target)))
-            }
-            destination = target
-        } else {
-            submit(.send(MWBPacket(.explorerDragDrop, from: target, to: source)))
-            destination = target
-        }
-    }
-
-    func inspect(for target: MachineID) {
+    func inspect(for target: MachineID, decide: ((FileOffer?) -> Bool)? = nil) {
         if dropping != nil {
             hideDrop()
             submit(.send(MWBPacket(.clipboardDragDropOperation, to: target)))
             return
         }
-        guard source != nil else { return }
-        if destination != nil { submit(.clipboard(.cancelDrag)) }
-        destination = target
-        if let file {
-            placePanel()
-            submit(.clipboard(.drag(file, target)))
-            return
-        }
+        guard incomingPress || decide != nil else { return }
+        if captureTarget != nil { stopCapture() }
         captureTarget = target
-        placePanel()
-        cleanup?.cancel()
+        self.decide = decide
+        panel.park(at: .pointer, hide: false)
         cleanup = Task {
             try? await Task.sleep(for: .milliseconds(500))
             if !Task.isCancelled { stopCapture() }
         }
     }
 
-    private func placePanel() {
-        let p = NSEvent.mouseLocation
-        panel.setFrame(NSRect(x: p.x - 32, y: p.y - 32, width: 64, height: 64), display: true)
-        panel.orderFrontRegardless()
+    func park(at point: CGPoint, hide: Bool) -> Bool {
+        guard file != nil else { return false }
+        panel.park(at: point, hide: hide)
+        return true
     }
 
     private func capture(_ url: URL) -> Bool {
-        if file == url { return true }
+        if let file { return file == url }
         guard let target = captureTarget else { return false }
         file = url
-        submit(.clipboard(.drag(url, target)))
-        // Keep the panel under the pointer until Finder has finished the drag.
-        endInspection()
+        validation = Task {
+            // Validate and open once. Hand off the same file even if it is
+            // renamed while the drag is in progress.
+            let result = await Task.detached(priority: .userInitiated) {
+                try FileOffer(url)
+            }.result
+            guard !Task.isCancelled else { return }
+            guard case .success(let offer) = result else {
+                stopCapture()
+                return
+            }
+            if let decide {
+                self.decide = nil
+                guard decide(offer) else {
+                    stopCapture()
+                    return
+                }
+            } else {
+                offeredFile = true
+                submit(.clipboard(.drag(offer, target)))
+            }
+            endInspection()
+        }
         return true
     }
 
@@ -121,6 +103,7 @@ final class DragDropManager {
 
     func beginDrop(from id: MachineID) {
         dropping = provider ?? id
+        onDropVisibilityChanged?(true)
         moveIndicator(to: .pointer)
     }
 
@@ -137,30 +120,40 @@ final class DragDropManager {
     }
 
     func hideDrop() {
-        if dropping != nil { indicator.orderOut(nil) }
+        if dropping != nil {
+            indicator.orderOut(nil)
+            onDropVisibilityChanged?(false)
+        }
         dropping = nil
     }
 
     func release() {
         if let dropping { submit(.clipboard(.drop(dropping))) }
-        if destination != nil { submit(.clipboard(.released)) }
+        if offeredFile { submit(.clipboard(.released)) }
         clearDrag()
     }
 
     func cancel() {
-        if destination != nil { submit(.clipboard(.cancelDrag)) }
+        if offeredFile { submit(.clipboard(.cancelDrag)) }
         reset()
     }
 
     private func stopCapture() {
-        if captureTarget != nil { panel.orderOut(nil) }
+        if captureTarget != nil {
+            panel.orderOut(nil)
+            file = nil
+        }
         endInspection()
     }
 
     private func endInspection() {
+        validation?.cancel()
+        validation = nil
         cleanup?.cancel()
         cleanup = nil
         captureTarget = nil
+        _ = decide?(nil)
+        decide = nil
         let release = afterInspection
         afterInspection = nil
         release?()
@@ -174,18 +167,20 @@ final class DragDropManager {
     private func clearDrag() {
         stopCapture()
         hideDrop()
-        source = nil
+        incomingPress = false
         file = nil
         provider = nil
-        destination = nil
+        offeredFile = false
     }
 }
 
 @MainActor
-private final class FileDropView: NSView {
+private final class FileDropView: CursorView {
     var accept: ((URL) -> Bool)?
+    var dropped: (() -> Void)?
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSourceOperationMask.contains(.copy) else { return [] }
         let files =
             sender.draggingPasteboard.readObjects(
                 forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
@@ -198,6 +193,7 @@ private final class FileDropView: NSView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         // The file was already offered on entry. Copy keeps the original in Finder.
         window?.orderOut(nil)
+        if hidesPointer { dropped?() }
         return true
     }
 

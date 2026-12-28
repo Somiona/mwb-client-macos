@@ -125,6 +125,7 @@ enum ClipboardCodec {
 struct InlineClipboard {
     private var bytes = Data()
     private var type: PackageType?
+    var isEmpty: Bool { type == nil }
 
     mutating func append(_ packet: MWBPacket) throws {
         guard type == nil || type == packet.packageType,
@@ -141,10 +142,13 @@ struct InlineClipboard {
     }
 }
 
-enum ClipboardContent: Sendable {
+typealias ClipboardContent = ClipboardPayload<URL>
+typealias ClipboardCopy = ClipboardPayload<FileOffer>
+
+enum ClipboardPayload<File: Sendable>: Sendable {
     case text(Data)
     case image(Data)
-    case file(URL)
+    case file(File)
 
     var kind: ContentKind {
         switch self {

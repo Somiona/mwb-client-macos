@@ -96,6 +96,73 @@ final class SharingTests: XCTestCase {
         }
     }
 
+    func testPointerBurstsPreserveClickPositionsRelativeDistanceAndKeyOrderDuringCopy() async throws {
+        try await withPair { host, guest in
+            let image = Data(repeating: 0x37, count: 1_048_576)
+            host.submit(.clipboard(.share(.image(image))))
+            func send(_ data: MouseData) { host.submit(.send(data.packet(to: guestID))) }
+            for x in 1...1200 { send(MouseData(x: Int32(x), y: 42, dwFlags: 0x200)) }
+            send(MouseData(x: 1200, y: 42, dwFlags: 0x201))
+            for x in 1201...2400 { send(MouseData(x: Int32(x), y: 42, dwFlags: 0x200)) }
+            send(MouseData(x: 2400, y: 42, dwFlags: 0x202))
+            host.submit(.send(KeyboardData(vkCode: 0x41).packet(to: guestID)))
+            for _ in 0..<900 { send(.relative(CGPoint(x: 1, y: -2), message: .mouseMove, wheel: 0)) }
+            send(.relative(.zero, message: .mouseWheel, wheel: -120))
+            for _ in 0..<500 { send(.relative(CGPoint(x: -3, y: 1), message: .mouseMove, wheel: 0)) }
+            host.submit(.send(KeyboardData(vkCode: 0x41, flags: 128).packet(to: guestID)))
+
+            var copyReceived = false
+            var position = CGPoint.zero
+            var checkpoints: [CGPoint] = []
+            var events: [String] = []
+            while !copyReceived || events.last != "key up" {
+                let event = try await guest.next { event -> NodeEvent? in
+                    switch event {
+                    case .packet, .clipboard: return event
+                    default: return nil
+                    }
+                }
+                switch event {
+                case .clipboard(.image(let data), .paste):
+                    XCTAssertEqual(data.prefix(image.count), image)
+                    copyReceived = true
+                case .packet(_, let packet) where packet.packageType == .keyboard:
+                    let key = KeyboardData(from: packet)
+                    XCTAssertEqual(key.vkCode, 0x41)
+                    events.append(key.isKeyUp ? "key up" : "key down")
+                    checkpoints.append(position)
+                case .packet(_, let packet) where packet.packageType == .mouse:
+                    let data = MouseData(from: packet)
+                    switch data.wmMessage {
+                    case .mouseMove:
+                        if let delta = data.relativeDelta {
+                            position.x += delta.x
+                            position.y += delta.y
+                        } else {
+                            position = data.location
+                        }
+                        continue
+                    case .lButtonDown: events.append("down")
+                    case .lButtonUp: events.append("up")
+                    case .mouseWheel:
+                        XCTAssertEqual(data.wheelDelta, -120)
+                        events.append("scroll")
+                    default: XCTFail("Unexpected pointer event")
+                    }
+                    checkpoints.append(position)
+                default: break
+                }
+            }
+            XCTAssertEqual(events, ["down", "up", "key down", "scroll", "key up"])
+            XCTAssertEqual(
+                checkpoints,
+                [
+                    CGPoint(x: 1200, y: 42), CGPoint(x: 2400, y: 42), CGPoint(x: 2400, y: 42),
+                    CGPoint(x: 3300, y: -1758), CGPoint(x: 1800, y: -1258),
+                ])
+        }
+    }
+
     func testLargeImageOverClipboardSocket() async throws {
         try await withPair { host, guest in
             let bytes = Data(repeating: 0x5a, count: 1024 * 1024 + 1)
@@ -114,7 +181,7 @@ final class SharingTests: XCTestCase {
                 let source = folder.appendingPathComponent("image 文档.txt")
                 let bytes = Data(repeating: 83, count: 65539)
                 try bytes.write(to: source)
-                sender.submit(.clipboard(.share(.file(source))))
+                sender.submit(.clipboard(.share(.file(try FileOffer(source)))))
                 sender.submit(.clipboard(.switched(target)))
                 guard case .file(let file) = try await receiver.clipboard(.paste) else {
                     return XCTFail("Expected a file URL")
@@ -129,7 +196,7 @@ final class SharingTests: XCTestCase {
 
             let empty = folder.appendingPathComponent("empty.txt")
             try Data().write(to: empty)
-            host.submit(.clipboard(.drag(empty, guestID)))
+            host.submit(.clipboard(.drag(try FileOffer(empty), guestID)))
             _ = try await guest.input(.clipboardDragDropOperation)
             guest.submit(.clipboard(.drop(hostID)))
             guard case .file(let drop) = try await guest.clipboard(.desktop) else {
@@ -148,7 +215,7 @@ final class SharingTests: XCTestCase {
             try Data().write(to: file)
             let handle = try FileHandle(forWritingTo: file)
             try handle.truncate(atOffset: limit + 1)
-            host.submit(.clipboard(.share(.file(file))))
+            host.submit(.clipboard(.share(.file(try FileOffer(file)))))
             _ = try await host.next { event in
                 if case .clipboardFailure = event { return true }
                 return nil
@@ -158,7 +225,7 @@ final class SharingTests: XCTestCase {
             try handle.write(contentsOf: Data([42]))
             try handle.close()
 
-            host.submit(.clipboard(.share(.file(file))))
+            host.submit(.clipboard(.share(.file(try FileOffer(file)))))
             host.submit(.clipboard(.switched(guestID)))
             guard case .file(let copy) = try await guest.clipboard(.paste) else {
                 return XCTFail("Missing 100 MiB copy")
@@ -264,7 +331,7 @@ final class SharingTests: XCTestCase {
         try await withPair { host, guest in
             let source = folder.appendingPathComponent("report.txt")
             try Data("new".utf8).write(to: source)
-            host.submit(.clipboard(.drag(source, guestID)))
+            host.submit(.clipboard(.drag(try FileOffer(source), guestID)))
             _ = try await guest.input(.clipboardDragDropOperation)
             host.submit(.clipboard(.cancelDrag))
             _ = try await guest.input(.clipboardDragDropEnd)
@@ -273,7 +340,7 @@ final class SharingTests: XCTestCase {
             try FileManager.default.createDirectory(at: guestInbox, withIntermediateDirectories: true)
             let original = guestInbox.appendingPathComponent("report.txt")
             try Data("existing".utf8).write(to: original)
-            host.submit(.clipboard(.drag(source, guestID)))
+            host.submit(.clipboard(.drag(try FileOffer(source), guestID)))
             _ = try await guest.input(.clipboardDragDropOperation)
             guest.submit(.clipboard(.drop(hostID)))
             guard case .file(let drop) = try await guest.clipboard(.desktop) else {
@@ -292,7 +359,7 @@ final class SharingTests: XCTestCase {
             let handle = try FileHandle(forWritingTo: file)
             try handle.truncate(atOffset: 256 * 1024 * 1024)
             try handle.close()
-            host.submit(.clipboard(.drag(file, guestID)))
+            host.submit(.clipboard(.drag(try FileOffer(file), guestID)))
             _ = try await guest.input(.clipboardDragDropOperation)
             guest.submit(.clipboard(.drop(hostID)))
             let transfer = try await guest.next { event -> FileTransfer? in

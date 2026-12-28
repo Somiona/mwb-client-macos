@@ -1,17 +1,18 @@
 import SwiftUI
 
 struct PermissionsView: View {
+    @Environment(AppCoordinator.self) private var coordinator
+    @Environment(\.scenePhase) private var phase
+
     var body: some View {
         Form {
             Section("Accessibility") {
-                TimelineView(.periodic(from: .now, by: 2)) { _ in
-                    let granted = InputCapture.hasAccessibilityPermission()
-                    Label(
-                        granted ? "Keyboard and mouse access granted" : "Access required for input sharing",
-                        systemImage: granted ? "checkmark.circle.fill" : "lock"
-                    )
-                    .foregroundStyle(granted ? Color.green : Color.secondary)
-                }
+                let granted = coordinator.accessibilityGranted
+                Label(
+                    granted ? "Keyboard and mouse access granted" : "Access required for input sharing",
+                    systemImage: granted ? "checkmark.circle.fill" : "lock"
+                )
+                .foregroundStyle(granted ? Color.green : Color.secondary)
                 Button("Open Accessibility Settings", action: InputCapture.openAccessibilitySettings)
             }
             Section("Optional permissions") {
@@ -24,5 +25,9 @@ struct PermissionsView: View {
                 }
             }
         }.formStyle(.grouped).navigationTitle("Permissions")
+            .onAppear { coordinator.checkInputAccess() }
+            .onChange(of: phase) { _, new in
+                if new == .active { coordinator.checkInputAccess() }
+            }
     }
 }

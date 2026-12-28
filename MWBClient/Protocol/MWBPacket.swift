@@ -45,6 +45,7 @@ enum PackageType: UInt8 {
 
 struct MWBPacket {
     private var bytes: Data
+    private(set) var packageType: PackageType?
 
     init(_ kind: PackageType, from sender: MachineID = .none, to destination: MachineID = .all) {
         bytes = Data(count: MWBConstants.bigPacketSize)
@@ -56,16 +57,32 @@ struct MWBPacket {
     init(rawData: Data) {
         bytes = Data(count: MWBConstants.bigPacketSize)
         bytes.replaceSubrange(0..<rawData.count, with: rawData)
+        packageType = Self.kind(bytes[0])
+    }
+
+    // An authenticated record can hold many frames or just a fragment of one.
+    init?(reading input: inout Data, magic: UInt32) throws {
+        guard input.count >= MWBConstants.smallPacketSize else { return nil }
+        guard let kind = Self.kind(input[input.startIndex]) else { throw WireError.invalidMessage }
+        let size = kind.isBig ? MWBConstants.bigPacketSize : MWBConstants.smallPacketSize
+        guard input.count >= size else { return nil }
+        packageType = kind
+        bytes = Data(input.prefix(size))
+        guard validHeader(magic: magic) else { throw WireError.invalidMessage }
+        input = input.count == size ? Data() : input.dropFirst(size)
     }
 
     // MARK: - Header fields
 
     var type: UInt8 {
         get { bytes[0] }
-        set { bytes[0] = newValue }
+        set {
+            bytes[0] = newValue
+            packageType = Self.kind(newValue)
+        }
     }
 
-    var packageType: PackageType? {
+    private static func kind(_ type: UInt8) -> PackageType? {
         // Matrix packets use bitwise flags (Swap=2, TwoRow=4), so type can be 128, 130, 132, 134
         if type >= 128 && type <= 134 && (type & ~UInt8(6)) == 128 {
             return .matrix
@@ -179,7 +196,7 @@ struct MWBPacket {
         return frame.transmittedData
     }
 
-    private var headerSum: UInt8 { bytes[2..<32].reduce(0, &+) }
+    private var headerSum: UInt8 { bytes.withUnsafeBytes { $0[2..<32].reduce(0, &+) } }
 
     func validHeader(magic: UInt32) -> Bool {
         checksum == headerSum && magic0 == UInt8(truncatingIfNeeded: magic >> 16)

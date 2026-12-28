@@ -27,6 +27,7 @@ enum NodeEvent: Sendable {
 
 enum NodeCommand: Sendable {
     case send(MWBPacket)
+    case enter(MWBPacket)
     case layout(Layout)
     case activity(Bool)
     case refresh
@@ -35,10 +36,10 @@ enum NodeCommand: Sendable {
 
 enum ClipboardCommand: Sendable {
     case cancelTransfer(UUID)
-    case share(ClipboardContent?)
+    case share(ClipboardCopy?)
     case policy(ClipboardPolicy)
     case switched(MachineID)
-    case drag(URL, MachineID)
+    case drag(FileOffer, MachineID)
     case released
     case cancelDrag
     case drop(MachineID)
@@ -46,9 +47,8 @@ enum ClipboardCommand: Sendable {
 }
 
 actor NetworkManager {
-    nonisolated let events: AsyncStream<NodeEvent>
-    private let output: AsyncStream<NodeEvent>.Continuation
-    private nonisolated let commands = AsyncStream<NodeCommand>.makeStream()
+    nonisolated let events = MessageQueue<NodeEvent>()
+    private nonisolated let commands = MessageQueue<NodeCommand>()
     let config: NodeConfiguration
     var local: Machine { config.local }
     private var layout: Layout
@@ -64,6 +64,7 @@ actor NetworkManager {
     private var removed = Set<String>()
     private var sockets: [ObjectIdentifier: NWConnection] = [:]
     private var links: [ObjectIdentifier: MessageLink] = [:]
+    private var routes: [MachineID: MessageLink] = [:]
     private var dedup: [MachineID: PackageDeduplicator] = [:]
     private var serial = UInt32.random(in: 1..<0x7fff_ffff)
     private var active = false
@@ -74,13 +75,15 @@ actor NetworkManager {
         self.layout = layout
         generated = config.generated
         transfers.policy = config.clipboard
-        let channel = AsyncStream<NodeEvent>.makeStream()
-        events = channel.stream
-        output = channel.continuation
     }
 
-    nonisolated func submit(_ command: NodeCommand) { commands.continuation.yield(command) }
-    nonisolated func emit(_ event: NodeEvent) { output.yield(event) }
+    nonisolated func submit(_ command: NodeCommand) {
+        if !commands.enqueue(command) { events.finish(with: .failure("Input sender stalled")) }
+    }
+
+    nonisolated func emit(_ event: NodeEvent) {
+        if !events.enqueue(event) { events.finish(with: .failure("Input receiver stalled")) }
+    }
 
     func start() throws {
         guard !running else { return }
@@ -89,7 +92,7 @@ actor NetworkManager {
         magic = MWBCrypto.magic(config.key)
         layout.include(local.name)
         for channel in Channel.allCases {
-            let parameters = NWConnection.mwbParameters()
+            let parameters = NWConnection.mwbParameters(for: channel)
             if config.loopbackOnly { parameters.requiredInterfaceType = .loopback }
             parameters.allowLocalEndpointReuse = true
             let port = config.port + (channel == .messages ? 1 : 0)
@@ -105,8 +108,8 @@ actor NetworkManager {
         running = true
         for listener in listeners.values { listener.start(queue: .global(qos: .userInitiated)) }
         workers = [
-            Task {
-                for await command in commands.stream {
+            Task(priority: .high) {
+                for await command in commands {
                     if !running { break }
                     handle(command)
                 }
@@ -130,7 +133,7 @@ actor NetworkManager {
 
     func stop() async {
         running = false
-        commands.continuation.finish()
+        commands.finish()
         for worker in workers { worker.cancel() }
         for listener in listeners.values { listener.cancel() }
         let pendingTransfers = transfers.connections.values.map(\.worker)
@@ -147,7 +150,7 @@ actor NetworkManager {
         deadline.cancel()
         for socket in sockets.values { socket.cancel() }
         for transfer in pendingTransfers { await transfer.value }
-        output.finish()
+        events.finish()
     }
 
     private func listenerChanged(_ channel: Channel, _ state: NWListener.State) {
@@ -171,8 +174,7 @@ actor NetworkManager {
     }
 
     func link(to id: MachineID) -> MessageLink? {
-        links.values.first { $0.peer.id == id && $0.role == .client }
-            ?? links.values.first { $0.peer.id == id }
+        routes[id]
     }
 
     private func maintainConnections() {
@@ -196,7 +198,7 @@ actor NetworkManager {
         if config.loopbackOnly && address != "127.0.0.1" { return }
         guard attempts.insert(address.lowercased()).inserted else { return }
         emit(.status(name ?? host, "Connecting"))
-        let socket = NWConnection.dial(address, port: config.remotePort + 1)
+        let socket = NWConnection.dial(address, port: config.remotePort + 1, channel: .messages)
         openMessage(socket, role: .client, host: address, expected: name)
     }
 
@@ -257,9 +259,10 @@ actor NetworkManager {
         let new = layout.index(peer.name) == nil
         layout.include(peer.name)
         guard layout.index(peer.name) != nil else { throw WireError.busy }
-        let link = MessageLink(stream, peer, address, role)
+        let link = MessageLink(stream, peer, address, role, magic: magic)
         addresses[peer.name.lowercased()] = link.address
         links[ObjectIdentifier(link.socket)] = link
+        if role == .client || routes[peer.id] == nil { routes[peer.id] = link }
         emit(.peers(peers, layout))
         send(local.announce(generated ? .heartbeatEx : .heartbeat, to: peer.id))
         if new && link.role == .server { layout.messages.forEach(send) }
@@ -269,6 +272,9 @@ actor NetworkManager {
         guard let link = links.removeValue(forKey: id) else { return }
         link.finish()
         let peer = link.peer
+        if routes[peer.id]?.socket === link.socket {
+            routes[peer.id] = links.values.first { $0.peer.id == peer.id }
+        }
         if self.link(to: peer.id) == nil {
             dedup[peer.id] = nil
             transfers.disconnected(peer.id)
@@ -281,30 +287,25 @@ actor NetworkManager {
         }
     }
 
-    private var broadcastLinks: [MessageLink] {
-        peers.compactMap { link(to: $0.id) }
-    }
+    func send(_ packet: MWBPacket) { send(packet, entering: false) }
 
-    private func frame(_ packet: MWBPacket) -> Data {
+    private func send(_ packet: MWBPacket, entering: Bool) {
         var result = packet
         if result.src == .none { result.src = local.id }
         serial &+= 1
         result.id = serial
-        return result.framed(magic: magic)
-    }
-
-    func send(_ packet: MWBPacket) {
-        let bytes = frame(packet)
+        let message = MessageWrite.message(result, entering: entering)
         if packet.des == .all {
-            for link in broadcastLinks { link.enqueue(.message(bytes)) }
+            for link in routes.values { link.enqueue(message) }
         } else {
-            link(to: packet.des)?.enqueue(.message(bytes))
+            routes[packet.des]?.enqueue(message)
         }
     }
 
     private func handle(_ command: NodeCommand) {
         switch command {
         case .send(let packet): send(packet)
+        case .enter(let packet): send(packet, entering: true)
         case .activity(let enabled): active = enabled
         case .layout(let updated):
             updated.messages.forEach(send)
@@ -327,6 +328,7 @@ actor NetworkManager {
         removed.subtract(updated.slots.map { $0.lowercased() })
         layout = updated
         for link in links.values where layout.index(link.peer.name) == nil {
+            routes[link.peer.id] = nil
             link.socket.cancel()
         }
         emit(.peers(peers, layout))
@@ -335,18 +337,18 @@ actor NetworkManager {
 
     private func receive(_ stream: AuthenticatedStream, from peer: Machine) async throws {
         var matrix = MatrixReceiver()
-        var clipboard = InlineClipboard()
         while running {
-            let packet = try await stream.readMessage(magic: magic)
+            let (packet, content) = try await stream.readEvent(for: local.id, magic: magic)
             guard running, let type = packet.packageType else { break }
-            guard packet.des == local.id || packet.des == .all else { continue }
             guard type != .handshake && type != .handshakeAck else { throw WireError.invalidMessage }
+            // A switch may arrive before ClipboardDataEnd. Retire the prior
+            // offer as soon as the first fragment arrives, as PowerToys does.
             if type == .clipboardText || type == .clipboardImage {
-                try clipboard.append(packet)
+                transfers.pending = nil
+                transfers.copy = nil
                 continue
             }
             let completeLayout = type == .matrix ? matrix.accept(packet) : nil
-            let content = type == .clipboardDataEnd ? clipboard.finish() : nil
             if dedup[peer.id, default: PackageDeduplicator()].isDuplicate(packet.id) { continue }
             switch type {
             case .byeBye:
@@ -367,8 +369,6 @@ actor NetworkManager {
             case .matrix:
                 if let completeLayout { apply(completeLayout) }
             case .clipboardDataEnd:
-                transfers.pending = nil
-                transfers.copy = nil
                 if let content, transfers.policy.permits(content.kind) { emit(.clipboard(content, .paste)) }
             case .clipboard, .machineSwitched, .clipboardAsk, .clipboardCapture:
                 clipboardSignal(packet, peer: peer)
@@ -381,7 +381,7 @@ actor NetworkManager {
     func inline(_ type: PackageType, bytes: Data) {
         let first = serial &+ 1
         serial &+= UInt32((bytes.count + 47) / 48 + 1)
-        let message = MessageWrite.clipboard(type, bytes, sender: local.id, firstID: first, magic: magic)
-        for link in broadcastLinks { link.enqueue(message) }
+        let message = MessageWrite.clipboard(type, bytes, sender: local.id, firstID: first)
+        for link in routes.values { link.enqueue(message) }
     }
 }

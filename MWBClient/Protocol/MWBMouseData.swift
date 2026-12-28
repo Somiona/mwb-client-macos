@@ -15,6 +15,25 @@ enum WMMouseMessage: UInt32 {
     case mouseHWheel = 0x020E
 }
 
+extension MWBPacket {
+    func coalescedMotion(with next: MWBPacket) -> MWBPacket? {
+        guard packageType == .mouse, next.packageType == .mouse, src == next.src, des == next.des,
+            dataUInt32(at: 12) == WMMouseMessage.mouseMove.rawValue,
+            next.dataUInt32(at: 12) == WMMouseMessage.mouseMove.rawValue
+        else { return nil }
+        switch (MouseData(from: self).relativeDelta, MouseData(from: next).relativeDelta) {
+        case (nil, nil): return next
+        case (let first?, let second?):
+            let total = CGPoint(x: first.x + second.x, y: first.y + second.y)
+            guard max(abs(total.x), abs(total.y)) <= CGFloat(Int32.max - 100_000) else { return nil }
+            var result = next
+            MouseData.relative(total, message: .mouseMove, wheel: 0).write(to: &result)
+            return result
+        default: return nil
+        }
+    }
+}
+
 struct MouseData {
     var x: Int32
     var y: Int32

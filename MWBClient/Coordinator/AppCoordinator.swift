@@ -21,6 +21,7 @@ final class AppCoordinator {
     private(set) var peers: [Machine] = []
     private(set) var statuses: [String: String] = [:]
     private(set) var inputState = InputSharingState.inactive
+    private(set) var accessibilityGranted = false
     var isSharingEnabled: Bool { inputState == .active }
     private(set) var errorMessage: String?
     private(set) var lastActivity: String?
@@ -37,6 +38,7 @@ final class AppCoordinator {
         self.settings = settings
         transfers.cancelTransfer = { [weak self] id in self?.node?.submit(.clipboard(.cancelTransfer(id))) }
         settings.onChange = { [weak self] old, new in
+            self?.input?.preferencesChanged(from: old, to: new)
             if old.clipboard != new.clipboard {
                 self?.node?.submit(.clipboard(.policy(new.clipboard)))
                 self?.clipboard?.start(new.clipboard)
@@ -122,7 +124,8 @@ final class AppCoordinator {
 
     private func startSharing(_ mesh: NetworkManager) {
         let manager = ClipboardManager(submit: mesh.submit, report: { [weak self] in self?.show($0) })
-        let controller = InputController(settings: settings, submit: mesh.submit, switched: manager.switched)
+        let controller = InputController(
+            settings: settings, submit: { mesh.submit($0) }, switched: manager.switched)
         input = controller
         clipboard = manager
         manager.start(settings.options.clipboard)
@@ -135,10 +138,12 @@ final class AppCoordinator {
     }
 
     func checkInputAccess(retry: Bool = false) {
+        let granted = InputCapture.hasAccessibilityPermission()
+        if accessibilityGranted != granted { accessibilityGranted = granted }
         guard let input else { return }
-        if !InputCapture.hasAccessibilityPermission() {
+        if !granted {
             if isSharingEnabled { input.stop() }
-            inputState = .needsAccessibility
+            if inputState != .needsAccessibility { inputState = .needsAccessibility }
         } else if !isSharingEnabled && (inputState != .startFailed || retry) {
             inputState = input.start() ? .active : .startFailed
         }
@@ -203,6 +208,8 @@ final class AppCoordinator {
         input?.displaysChanged()
         transfers.position()
     }
+
+    func focusChanged() { input?.refreshFullscreen() }
 
     private func show(_ status: String, transfer: TransferItem? = nil) {
         lastActivity = status

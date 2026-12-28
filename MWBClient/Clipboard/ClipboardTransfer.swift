@@ -44,7 +44,7 @@ struct FileOffer: Sendable {
     let name: String
     let length: Int
 
-    init(_ url: URL, action: ClipboardAction) throws {
+    init(_ url: URL) throws {
         let attrs = try url.resourceValues(forKeys: [.volumeIsLocalKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard attrs.volumeIsLocal == true, attrs.isRegularFile == true, attrs.isSymbolicLink != true else {
             throw WireError.invalidTransfer
@@ -53,7 +53,6 @@ struct FileOffer: Sendable {
         guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
         file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         length = Int(try file.seekToEnd())
-        guard action != .paste || length <= ClipboardCodec.fileLimit else { throw WireError.oversized }
         // A path prefix keeps Windows from interpreting names like image.jpg as a clipboard bitmap.
         name = "C:\\MWB\\" + String(url.lastPathComponent.map { "\\/:*?\"<>|".contains($0) ? "_" : $0 })
     }
@@ -81,13 +80,11 @@ enum ClipboardOffer: Sendable {
     case file(FileOffer)
     case memory(Data, name: String)
 
-    init(_ content: ClipboardContent, action: ClipboardAction) throws {
+    init(_ content: ClipboardCopy) {
         switch content {
-        case .file(let url): self = .file(try FileOffer(url, action: action))
+        case .file(let file): self = .file(file)
         case .text(let data): self = .memory(data, name: "text")
-        case .image(let data):
-            // PowerToys opens a received capture as a file in Paint.
-            self = .memory(data, name: action == .capture ? "C:\\MWB\\Screenshot.png" : "image")
+        case .image(let data): self = .memory(data, name: "image")
         }
     }
 

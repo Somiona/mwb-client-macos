@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         workspace.addObserver(
             self, selector: #selector(sleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification]
+        {
+            workspace.addObserver(self, selector: #selector(focusChanged), name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(displaysChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -52,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @objc private func sleep() { Task { await Self.coordinator?.handleSleep() } }
     @objc private func wake() { Self.coordinator?.handleWake() }
     @objc private func displaysChanged() { Self.coordinator?.displaysChanged() }
+    @objc private func focusChanged() { Self.coordinator?.focusChanged() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let coordinator = Self.coordinator, coordinator.running else { return .terminateNow }

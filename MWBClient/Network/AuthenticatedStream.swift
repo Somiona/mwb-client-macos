@@ -11,20 +11,22 @@ enum Role: UInt8, Sendable {
 }
 
 extension NWConnection {
-    static func mwbParameters() -> NWParameters {
+    static func mwbParameters(for channel: Channel) -> NWParameters {
         let options = NWProtocolTCP.Options()
         options.noDelay = true
         options.enableKeepalive = true
         options.keepaliveIdle = 15
         options.keepaliveInterval = 5
         options.keepaliveCount = 3
-        return NWParameters(tls: nil, tcp: options)
+        let parameters = NWParameters(tls: nil, tcp: options)
+        if channel == .messages { parameters.serviceClass = .responsiveData }
+        return parameters
     }
 
-    static func dial(_ host: String, port: UInt16) -> NWConnection {
+    static func dial(_ host: String, port: UInt16, channel: Channel) -> NWConnection {
         return NWConnection(
             host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!,
-            using: mwbParameters())
+            using: mwbParameters(for: channel))
     }
 
     func deadline(_ seconds: Int) -> Task<Void, Never> {
@@ -44,12 +46,12 @@ extension NWConnection {
         }
     }
 
-    fileprivate func readBytes(_ count: Int) async throws -> Data {
+    fileprivate func readBytes(_ count: Int, upTo limit: Int? = nil) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
-            receive(minimumIncompleteLength: count, maximumLength: count) { data, _, _, error in
+            receive(minimumIncompleteLength: count, maximumLength: limit ?? count) { data, _, _, error in
                 if let error {
                     continuation.resume(throwing: error)
-                } else if let data, data.count == count {
+                } else if let data, data.count >= count {
                     continuation.resume(returning: data)
                 } else {
                     continuation.resume(throwing: WireError.closed)
@@ -66,7 +68,9 @@ actor AuthenticatedStream {
     private let channel: Channel
     private var writer: RecordCipher
     private var reader: RecordCipher
+    private var incoming = Data()
     private var plaintext = Data()
+    private var inline = InlineClipboard()
     private var finishedWriting = false
 
     private init(socket: NWConnection, channel: Channel, writer: RecordCipher, reader: RecordCipher) {
@@ -107,22 +111,35 @@ actor AuthenticatedStream {
         }
     }
 
+    // Take everything already available with the header. A complete mouse
+    // record normally needs one receive, with no wait for a second record.
+    private func readThrough(_ count: Int) async throws {
+        let bytes = try await socket.readBytes(count - incoming.count, upTo: Self.maxPayload + 18)
+        if incoming.isEmpty { incoming = bytes } else { incoming.append(bytes) }
+    }
+
     private func nextRecord() async throws -> Data {
         let timeout = channel == .clipboard ? socket.deadline(30) : nil
         defer { timeout?.cancel() }
-        let header = try await socket.readBytes(2)
-        let count = Int(header[0]) * 256 + Int(header[1])
+        if incoming.count < 2 { try await readThrough(2) }
+        let index = incoming.startIndex
+        let count = Int(incoming[index]) * 256 + Int(incoming[index + 1])
         guard count <= Self.maxPayload else { throw WireError.oversized }
-        let encrypted = try await socket.readBytes(count + 16)
-        return try reader.open(encrypted, header: header)
+        let total = 2 + count + 16
+        if incoming.count < total { try await readThrough(total) }
+        let record = incoming.prefix(total)
+        incoming = incoming.count == total ? Data() : incoming.dropFirst(total)
+        return try reader.open(record.dropFirst(2), header: record.prefix(2))
+    }
+
+    private func refill() async throws {
+        let record = try await nextRecord()
+        guard !record.isEmpty else { throw WireError.closed }
+        if plaintext.isEmpty { plaintext = record } else { plaintext.append(record) }
     }
 
     func read(_ count: Int) async throws -> Data {
-        while plaintext.count < count {
-            let record = try await nextRecord()
-            guard !record.isEmpty else { throw WireError.closed }
-            if plaintext.isEmpty { plaintext = record } else { plaintext.append(record) }
-        }
+        while plaintext.count < count { try await refill() }
         let value = Data(plaintext.prefix(count))
         plaintext = plaintext.count == count ? Data() : plaintext.dropFirst(count)
         return value
@@ -150,13 +167,28 @@ actor AuthenticatedStream {
         }
     }
 
-    func readMessage(magic: UInt32) async throws -> MWBPacket {
-        let head = try await read(32)
-        let packet = MWBPacket(rawData: head)
-        guard packet.validHeader(magic: magic), packet.packageType != nil else { throw WireError.invalidMessage }
-        guard packet.isBig else { return packet }
-        let tail = try await read(32)
-        return MWBPacket(rawData: head + tail)
+    private func readMessage(magic: UInt32) async throws -> MWBPacket {
+        while true {
+            if let packet = try MWBPacket(reading: &plaintext, magic: magic) { return packet }
+            try await refill()
+        }
+    }
+
+    // Assemble clipboard fragments on the connection. A 1 MiB copy otherwise
+    // needs over 21,000 round trips between the stream and the session actor.
+    func readEvent(for local: MachineID, magic: UInt32) async throws -> (MWBPacket, ClipboardContent?) {
+        while true {
+            let packet = try await readMessage(magic: magic)
+            guard packet.des == local || packet.des == .all else { continue }
+            switch packet.packageType {
+            case .clipboardText, .clipboardImage:
+                let first = inline.isEmpty
+                try inline.append(packet)
+                if first { return (packet, nil) }
+            case .clipboardDataEnd: return (packet, inline.finish())
+            default: return (packet, nil)
+            }
+        }
     }
 
     func identify(_ local: Machine, magic: UInt32) async throws -> Machine {

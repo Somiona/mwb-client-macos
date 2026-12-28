@@ -63,51 +63,56 @@ struct ClipboardSession {
 
 extension NetworkManager {
     func handleClipboard(_ command: ClipboardCommand) {
-        do {
-            switch command {
-            case .cancelTransfer(let id):
-                transfers.connections[id]?.cancel()
-            case .policy(let policy):
-                transfers.reset()
-                transfers.policy = policy
-            case .share(let content):
-                transfers.copy = nil
-                transfers.pending = nil
-                guard let content, transfers.policy.permits(content.kind) else { return }
-                if let (type, bytes) = content.inline {
-                    inline(type, bytes: bytes)
-                } else {
-                    transfers.copy = try ClipboardOffer(content, action: .paste)
-                    send(local.announce(.clipboard))
+        switch command {
+        case .cancelTransfer(let id):
+            transfers.connections[id]?.cancel()
+        case .policy(let policy):
+            transfers.reset()
+            transfers.policy = policy
+        case .share(let content):
+            transfers.copy = nil
+            transfers.pending = nil
+            guard let content, transfers.policy.permits(content.kind) else { return }
+            if let (type, bytes) = content.inline {
+                inline(type, bytes: bytes)
+            } else {
+                if case .file(let file) = content, file.length > ClipboardCodec.fileLimit {
+                    emit(.clipboardFailure(WireError.oversized.localizedDescription))
+                    return
                 }
-            case .switched(let target):
-                if target == local.id {
-                    requestPendingCopy()
-                } else {
-                    send(MWBPacket(.machineSwitched, to: target))
-                }
-            case .drag(let url, let target):
-                guard transfers.policy.permits(.file), link(to: target) != nil else { return }
-                let offer = try ClipboardOffer(.file(url), action: .desktop)
-                transfers.drag = DirectedOffer(payload: offer, recipient: target)
-                send(MWBPacket(.clipboardDragDrop))
-                send(MWBPacket(.clipboardDragDropOperation, to: target))
-            case .released:
-                transfers.drag?.expires = .now + .seconds(30)
-            case .cancelDrag:
-                if let target = transfers.drag?.recipient { send(MWBPacket(.clipboardDragDropEnd, to: target)) }
-                transfers.drag = nil
-            case .drop(let source):
-                if transfers.policy.permits(.file) { request(from: source, action: .desktop) }
-            case .capture(let png, let target):
-                guard transfers.policy.screenshots && transfers.policy.permits(.image) else { return }
-                guard png.count <= ClipboardCodec.imageLimit else { throw WireError.oversized }
-                transfers.capture = DirectedOffer(
-                    payload: try ClipboardOffer(.image(png), action: .capture), recipient: target,
-                    expires: .now + .seconds(30))
-                send(MWBPacket(.clipboardCapture, to: target))
+                transfers.copy = ClipboardOffer(content)
+                send(local.announce(.clipboard))
             }
-        } catch { emit(.clipboardFailure(error.localizedDescription)) }
+        case .switched(let target):
+            if target == local.id {
+                requestPendingCopy()
+            } else {
+                send(MWBPacket(.machineSwitched, to: target))
+            }
+        case .drag(let file, let target):
+            guard transfers.policy.permits(.file), link(to: target) != nil else { return }
+            transfers.drag = DirectedOffer(payload: .file(file), recipient: target)
+            send(MWBPacket(.clipboardDragDrop))
+            send(MWBPacket(.clipboardDragDropOperation, to: target))
+        case .released:
+            transfers.drag?.expires = .now + .seconds(30)
+        case .cancelDrag:
+            if let target = transfers.drag?.recipient { send(MWBPacket(.clipboardDragDropEnd, to: target)) }
+            transfers.drag = nil
+        case .drop(let source):
+            if transfers.policy.permits(.file) { request(from: source, action: .desktop) }
+        case .capture(let png, let target):
+            guard transfers.policy.screenshots && transfers.policy.permits(.image) else { return }
+            guard png.count <= ClipboardCodec.imageLimit else {
+                emit(.clipboardFailure(WireError.oversized.localizedDescription))
+                return
+            }
+            // PowerToys opens a received capture as a file in Paint.
+            transfers.capture = DirectedOffer(
+                payload: .memory(png, name: "C:\\MWB\\Screenshot.png"), recipient: target,
+                expires: .now + .seconds(30))
+            send(MWBPacket(.clipboardCapture, to: target))
+        }
     }
 
     func clipboardSignal(_ packet: MWBPacket, peer: Machine) {
@@ -123,7 +128,7 @@ extension NetworkManager {
                 let route = link(to: peer.id), transfers.offer(to: peer.id, action: action) != nil
             else { return }
             startTransfer(
-                .dial(route.address, port: config.remotePort),
+                .dial(route.address, port: config.remotePort, channel: .clipboard),
                 request: ClipboardRequest(peer: peer, push: true, action: action))
         default: break
         }
@@ -140,7 +145,7 @@ extension NetworkManager {
         guard let route = link(to: source) else { return }
         if route.role == .client {
             startTransfer(
-                .dial(route.address, port: config.remotePort),
+                .dial(route.address, port: config.remotePort, channel: .clipboard),
                 request: ClipboardRequest(peer: route.peer, push: false, action: action))
         } else {
             transfers.waiting[source] = (action, .now + .seconds(30))

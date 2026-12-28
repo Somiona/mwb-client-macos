@@ -5,6 +5,51 @@ import XCTest
 
 @MainActor
 final class PasteboardTests: XCTestCase {
+    func testTiffIsSharedAsPngAndANewerCopyTakesPrecedenceAtHandoff() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let bitmap = try XCTUnwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 217, pixelsHigh: 143,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+        let tiff = try XCTUnwrap(bitmap.tiffRepresentation)
+        let received = expectation(description: "The destination can use the image")
+        let replaced = expectation(description: "Only the most recent copy reaches the other computer")
+        var copies: [ClipboardCopy] = []
+        let service = ClipboardManager(
+            board: board,
+            submit: { command in
+                switch command {
+                case .clipboard(.share(let content?)): copies.append(content)
+                case .clipboard(.switched):
+                    if copies.count == 1 { received.fulfill() } else { replaced.fulfill() }
+                default: break
+                }
+            }, report: { XCTFail($0) })
+        service.start(ClipboardPolicy())
+        defer { service.stop() }
+        board.clearContents()
+        board.setData(tiff, forType: .tiff)
+        service.switched(to: .random())
+        await fulfillment(of: [received], timeout: 3)
+        guard case .image(let bytes) = copies.first else { return XCTFail("Missing image") }
+        let png = try XCTUnwrap(NSBitmapImageRep(data: bytes))
+        XCTAssertTrue(bytes.starts(with: [137, 80, 78, 71]))
+        XCTAssertEqual(png.pixelsWide, bitmap.pixelsWide)
+        XCTAssertEqual(png.pixelsHigh, bitmap.pixelsHigh)
+
+        board.clearContents()
+        board.setData(tiff, forType: .tiff)
+        service.switched(to: .random())
+        board.clearContents()
+        board.setString("replacement", forType: .string)
+        await fulfillment(of: [replaced], timeout: 3)
+        XCTAssertEqual(copies.count, 2)
+        guard case .text(let data) = copies.last else { return XCTFail("Stale image won the handoff") }
+        XCTAssertEqual(try ClipboardText(compressed: data).plain, "replacement")
+    }
+
     func testAFileDropPreservesTheClipboardAndACopyCanBePastedWithoutSendingItBack() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

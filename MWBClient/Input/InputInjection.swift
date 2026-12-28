@@ -10,9 +10,9 @@ enum PointerAction: Equatable {
         switch message {
         case .mouseMove:
             if let delta = data.relativeDelta {
-                self = .move(CGPoint(x: position.x + delta.x, y: position.y + delta.y))
+                self = .move(desktop.visiblePoint(CGPoint(x: position.x + delta.x, y: position.y + delta.y)))
             } else {
-                self = .move(desktop.quartz(data.location.clamped))
+                self = .move(desktop.visiblePoint(desktop.quartz(data.location.clamped)))
             }
         case .mouseWheel, .mouseHWheel: self = .scroll(data.wheelDelta, message == .mouseHWheel)
         case .lButtonDown, .lButtonUp: self = .button(0, message == .lButtonDown)
@@ -29,6 +29,8 @@ final class InputInjection {
     private var buttons = Set<Int>()
     private var lastClick: (Int, CGPoint, Date, Int)?
     private var cursor: NSPanel?
+    private var lastPosition: CGPoint?
+    var position: CGPoint { lastPosition ?? .pointer }
 
     private var flags: CGEventFlags {
         downKeys.reduce(into: CGEventFlags()) { flags, code in
@@ -67,7 +69,8 @@ final class InputInjection {
                 case nil: .mouseMoved
                 default: .otherMouseDragged
                 }
-            let current = CGPoint.pointer
+            let current = position
+            lastPosition = point
             let event = mouse(type, button ?? 0, point)
             event?.setIntegerValueField(.mouseEventDeltaX, value: Int64(point.x - current.x))
             event?.setIntegerValueField(.mouseEventDeltaY, value: Int64(point.y - current.y))
@@ -81,7 +84,7 @@ final class InputInjection {
                 case 1: down ? .rightMouseDown : .rightMouseUp
                 default: down ? .otherMouseDown : .otherMouseUp
                 }
-            let point = CGPoint.pointer
+            let point = position
             if down {
                 let now = Date()
                 let count =
@@ -117,6 +120,7 @@ final class InputInjection {
         for key in downKeys { keyboard(key, down: false) }
         for button in buttons { perform(.button(button, false), draw: false) }
         lastClick = nil
+        lastPosition = nil
         cursor?.orderOut(nil)
     }
 
