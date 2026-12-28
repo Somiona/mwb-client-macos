@@ -26,10 +26,10 @@ using var outbound = AuthenticatedStream.Open(socket, false, false);
 var channel = outbound;
 
 const ID server = (ID)52301;
-int serial = 100;
-void Send(DATA packet)
+int serial = -1000;
+void Send(DATA packet, int? id = null)
 {
-    packet.Id = ++serial;
+    packet.Id = id ?? ++serial;
     packet.Src = server;
     var data = packet.Bytes;
     data[2] = (byte)(magic >> 16);
@@ -157,10 +157,41 @@ if (received.Where((b, i) => b != (byte)i).Any() || incoming.ReadByte() != -1)
     throw new InvalidDataException("Incorrect file data or missing end marker");
 Console.WriteLine("PASS  Windows pulled a dropped file from the Mac and verified every byte");
 channel = outbound;
-DATA keyUp;
-do { keyUp = Read(); } while (keyUp.Type != PackageType.Keyboard);
-if (keyUp.Kd.wVk != 0xA2 || (keyUp.Kd.dwFlags & 0x80) == 0)
-    throw new InvalidDataException("Missing Control release");
+void ExpectKey(int vk, bool released)
+{
+    DATA packet;
+    do { packet = Read(); } while (packet.Type != PackageType.Keyboard);
+    if (packet.Kd.wVk != vk || ((packet.Kd.dwFlags & 0x80) != 0) != released)
+        throw new InvalidDataException($"Expected key {vk}, released={released}, got {packet.Kd.wVk}/{packet.Kd.dwFlags}");
+}
+ExpectKey(0xA2, true);
+
+// Windows sends on both sockets. Delay one copy until after a burst of
+// movement and a counter wrap. A key-up can get an earlier ID but reach
+// the socket lock later. Legitimate key repeats each have their own ID.
+DATA Key(int vk, bool up = false) => new() {
+    Type = PackageType.Keyboard, Des = mac.Src, Kd = new KEYBDDATA { wVk = vk, dwFlags = up ? 0x80 : 0 }
+};
+serial = -64;
+Send(Key(0x4B));
+int firstDown = serial;
+int release = ++serial;
+Send(Key(0x44));
+for (int i = 0; i < 128; ++i)
+    Send(new DATA { Type = PackageType.Mouse, Des = mac.Src, Md = new MOUSEDATA { X = i, Y = 50, dwFlags = 0x200 } });
+Send(Key(0x4B, true), release);
+ExpectKey(0x4B, false);
+ExpectKey(0x44, false);
+ExpectKey(0x4B, true);
+for (int i = 0; i < 80; ++i) Send(Key(0x44));
+for (int i = 0; i < 80; ++i) ExpectKey(0x44, false);
+channel = inbound;
+Send(Key(0x4B), firstDown);
+Send(Key(0x4B, true), release);
+Send(Key(0x44, true));
+channel = outbound;
+ExpectKey(0x44, true);
+Console.WriteLine("PASS  Delayed duplicate input, counter wrap and out-of-order key release on two sockets");
 channel = inbound;
 Send(new DATA { Type = PackageType.ByeBye, Des = ID.ALL });
 await client.WaitForExitAsync(timeout.Token);

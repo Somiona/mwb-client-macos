@@ -19,6 +19,10 @@ struct KeyboardData {
         (flags & LLKHFFlag.extended.rawValue) != 0
     }
 
+    var release: Self {
+        Self(vkCode: vkCode, flags: flags | LLKHFFlag.up.rawValue)
+    }
+
     init(vkCode: UInt16 = 0, flags: UInt32 = 0) {
         self.vkCode = vkCode
         self.flags = flags

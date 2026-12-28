@@ -26,6 +26,13 @@ struct AdvancedView: View {
                         prompt: Text("Space separated"))
                 }
             }
+            Section("Keyboard") {
+                Picker("Windows keyboard layout", selection: $settings.options.keyboardLayout) {
+                    Text("Automatic (follow this Mac)").tag(nil as KeyboardLayout?)
+                    Text("US (ANSI)").tag(KeyboardLayout.us as KeyboardLayout?)
+                    Text("Brazilian (ABNT2)").tag(KeyboardLayout.abnt2 as KeyboardLayout?)
+                }
+            }
             Section {
                 Picker("Control + Option", selection: $settings.options.shortcuts.functionKeys) {
                     Text("F1 – F4").tag(true)

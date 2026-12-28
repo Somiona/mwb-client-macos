@@ -47,6 +47,7 @@ struct Preferences: Codable, Equatable {
     var reverseDNS = false
     var mappings = ""
     var relative = true
+    var keyboardLayout: KeyboardLayout?
     var blockCorners = false
     var hideCursor = true
     var drawCursor = false

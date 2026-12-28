@@ -21,7 +21,6 @@ final class InputController {
     }
     private var desktop = Desktop.current()
     private var options: Preferences { settings.options }
-    private var receivedKeys = Set<UInt16>()
     private var controller: MachineID?
     private var lastReport = ContinuousClock.Instant.now - .seconds(1)
     private var fullscreenCheck: Task<Void, Never>?
@@ -37,6 +36,15 @@ final class InputController {
             initialState: InputRouter(options: settings.options, desktop: desktop, submit: submit))
         drag = DragDropManager(submit: submit, onNativeDrop: cursor.enterPanel)
         drag.onDropVisibilityChanged = { [router] visible in router.withLock { $0.showingDrop = visible } }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(refreshKeyboard),
+            name: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil)
+    }
+
+    @objc private func refreshKeyboard() {
+        let mapping = KeyCodeMapper(layout: options.keyboardLayout, source: .current())
+        injection.mapping = mapping
+        router.withLock { $0.mapping = mapping }
     }
 
     func update(_ peers: [Machine], layout: Layout) {
@@ -47,6 +55,7 @@ final class InputController {
 
     func preferencesChanged(from old: Preferences, to new: Preferences) {
         router.withLock { $0.configure(new) }
+        if old.keyboardLayout != new.keyboardLayout { refreshKeyboard() }
         flush()
         if old.blockFullscreen != new.blockFullscreen || old.fullscreenExceptions != new.fullscreenExceptions {
             refreshFullscreen()
@@ -54,6 +63,10 @@ final class InputController {
     }
 
     func start() -> Bool {
+        refreshKeyboard()
+        let capsLock = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        router.withLock { $0.capsLock = capsLock }
+        injection.capsLock = capsLock
         refreshFullscreen()
         return capture.start()
     }
@@ -77,7 +90,6 @@ final class InputController {
     private func releaseIncoming() {
         controller = nil
         injection.reset()
-        receivedKeys.removeAll()
         drag.reset()
     }
 
@@ -93,7 +105,6 @@ final class InputController {
             switch action {
             case .releaseInjectedInput:
                 injection.reset()
-                receivedKeys.removeAll()
                 controller = nil
             case .capture(let point):
                 let nativeDrag = drag.park(at: point, hide: options.hideCursor)
@@ -115,6 +126,7 @@ final class InputController {
             case .release: drag.release()
             case .cancel: drag.cancel()
             case .indicator(let point): drag.moveIndicator(to: point)
+            case .capsLock(let enabled): injection.capsLock = enabled
             case .easy(let value): settings.options.easyMouse = value
             case .lock: lockScreen()
             }
@@ -167,14 +179,17 @@ final class InputController {
         case .keyboard:
             let key = KeyboardData(from: packet)
             controller = peer.id
-            if key.isKeyUp { receivedKeys.remove(key.vkCode) } else { receivedKeys.insert(key.vkCode) }
-            if !key.isKeyUp, receivedKeys.isSuperset(of: [0x5B, 0xA2, 0xA4]),
-                let scalar = UnicodeScalar(key.vkCode), String(scalar) == options.shortcuts.lock
+            if !key.isKeyUp, let scalar = UnicodeScalar(key.vkCode), String(scalar) == options.shortcuts.lock,
+                injection.lockModifiersHeld
             {
                 injection.reset()
                 lockScreen()
             } else {
                 injection.key(key)
+                if key.vkCode == 0x14 && !key.isKeyUp {
+                    let enabled = injection.capsLock
+                    router.withLock { $0.capsLock = enabled }
+                }
             }
         case .mouse:
             let pending = router.withLock { state in
@@ -226,7 +241,6 @@ final class InputController {
 
     private func hideMouse() {
         injection.reset()
-        receivedKeys.removeAll()
         drag.release()
         if options.hideCursor && !router.withLock({ $0.route.remote }) {
             let screen = desktop.screen(at: .pointer)

@@ -29,6 +29,8 @@ In **Screen Layout**, drag computers to swap slots, choose a single row or two r
 
 **Advanced** also offers number keys 1–4 in place of F1–F4, custom shortcut letters, relative mouse motion, corner blocking, full-screen exceptions and an optional on-screen cursor.
 
+**Advanced → Keyboard** follows the active Mac input source by default. If Windows uses a different layout, choose **US (ANSI)** or **Brazilian (ABNT2)**. This controls the slash, backslash, brackets and keypad decimal in both directions.
+
 ## Clipboard and files
 
 - Enable **Share clipboard** on both sides. New text, RTF, HTML and images can be shared. Small content travels on the message connection. For larger content and files, switch to the receiving computer within 30 seconds of copying.
@@ -52,6 +54,8 @@ make test
 ```
 
 The Release app is at `build/Products/Release/MWBClient.app`. Use `make run` for a local Debug build. Change targets and build settings in `project.yml` and regenerate the Xcode project after adding, renaming or removing files.
+
+To compile the executable with Swift Package Manager, run `swift build -c release`. The standalone Command Line Tools can build it with the macOS 26 SDK. If the default SDK requires a missing `SwiftUIMacros` plugin, select an installed 26.x SDK, for example `swift build -c release --sdk "$(xcrun --sdk macosx26.5 --show-sdk-path)"`. Use full Xcode for XCTest and the installable app bundle with its icon, permissions and version information.
 
 The optional interoperability suite requires the .NET 11 SDK. It compiles Microsoft's stream and packet code into a loopback peer. If the local reference lacks the authenticated stream, the script fetches the tagged source into a temporary directory.
 

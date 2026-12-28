@@ -349,7 +349,7 @@ actor NetworkManager {
                 continue
             }
             let completeLayout = type == .matrix ? matrix.accept(packet) : nil
-            if dedup[peer.id, default: PackageDeduplicator()].isDuplicate(packet.id) { continue }
+            guard dedup[peer.id, default: PackageDeduplicator()].accept(packet.id, type: type) else { continue }
             switch type {
             case .byeBye:
                 // A peer can have an incoming and an outgoing socket. ByeBye retires both.

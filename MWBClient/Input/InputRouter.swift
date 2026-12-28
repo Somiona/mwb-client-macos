@@ -16,6 +16,7 @@ enum InputAction: Sendable {
     case release
     case cancel
     case indicator(CGPoint)
+    case capsLock(Bool)
     case easy(EasyMouse)
     case lock
 
@@ -62,9 +63,13 @@ struct InputRouter: Sendable {
     var showingDrop = false
     private var press = Press.idle
     private var anchor: CGPoint?
-    private var pressed = Set<UInt16>()
-    private var forwarded = Set<UInt16>()
-    private var shortcuts = Set<UInt16>()
+    private enum HeldKey {
+        case consumed
+        case forwarded(KeyboardData)
+    }
+    var mapping = KeyCodeMapper()
+    var capsLock = false
+    private var heldKeys: [UInt16: HeldKey] = [:]
     private var lastLock: ContinuousClock.Instant?
     private var nextActivity = ContinuousClock.Instant.now
     private(set) var actions: [InputAction] = []
@@ -104,8 +109,7 @@ struct InputRouter: Sendable {
 
     mutating func reset() {
         restore()
-        pressed.removeAll()
-        shortcuts.removeAll()
+        heldKeys.removeAll()
         press = .idle
     }
 
@@ -193,10 +197,11 @@ struct InputRouter: Sendable {
         guard previous != target,
             target == local || target == .all || route.peers.contains(where: { $0.id == target })
         else { return }
-        for code in forwarded {
-            if let up = KeyCodeMapper.key(code, released: true) { submit(.send(up.packet(to: previous))) }
+        for (code, held) in heldKeys {
+            guard case .forwarded(let key) = held else { continue }
+            submit(.send(key.release.packet(to: previous)))
+            heldKeys[code] = previous == .all ? nil : .consumed
         }
-        forwarded.removeAll()
         // HideMouse releases keyboard modifiers on Windows. A cancelled
         // button gesture still needs its own release on the original peer.
         if case .remoteOnly(previous) = press {
@@ -252,21 +257,45 @@ struct InputRouter: Sendable {
         case .interrupted:
             reset()
             return .pass
-        case .key(let type, let code, let flags):
-            return keyboard(type, code, flags, now: now) ? .consume : .pass
+        case .key(let type, let code, let flags, let repeatKey):
+            return keyboard(type, code, flags, repeatKey: repeatKey, now: now) ? .consume : .pass
         case .mouse(let sample): return mouse(sample, now: now)
         }
     }
 
     private mutating func keyboard(
-        _ type: CGEventType, _ code: UInt16, _ flags: CGEventFlags,
+        _ type: CGEventType, _ code: UInt16, _ flags: CGEventFlags, repeatKey: Bool,
         now: ContinuousClock.Instant
     ) -> Bool {
-        let up = type == .keyUp || (type == .flagsChanged && pressed.contains(code))
-        if up { pressed.remove(code) } else { pressed.insert(code) }
-        if up && shortcuts.remove(code) != nil { return true }
-        guard let key = KeyCodeMapper.key(code, released: up) else { return route.remote }
-        if !up && key.vkCode == 0x1B {
+        if type == .flagsChanged && code == 0x39 {
+            // The physical release can report the same latched state as the press.
+            let enabled = flags.contains(.maskAlphaShift)
+            guard enabled != capsLock else { return route.remote }
+            capsLock = enabled
+            if !route.remote { actions.append(.capsLock(enabled)) }
+            if route.destination != local {
+                let toggle = KeyboardData(vkCode: 0x14)
+                submit(.send(toggle.packet(to: route.destination)))
+                submit(.send(toggle.release.packet(to: route.destination)))
+            }
+            return route.remote
+        }
+        let up = type == .keyUp || (type == .flagsChanged && ModifierKey(code)?.isDown(in: flags) == false)
+        if up {
+            // A press delivered locally before the handoff keeps its local release.
+            guard let held = heldKeys.removeValue(forKey: code) else { return false }
+            guard case .forwarded(let key) = held else { return true }
+            submit(.send(key.release.packet(to: route.destination)))
+            return route.remote
+        }
+        if let held = heldKeys[code] {
+            guard case .forwarded(let key) = held else { return true }
+            if type == .keyDown { submit(.send(key.packet(to: route.destination))) }
+            return route.remote
+        }
+        if repeatKey { return false }
+        guard let key = mapping.key(code) else { return route.remote }
+        if key.vkCode == 0x1B {
             if case .file = press {
                 restore()
                 return false
@@ -274,19 +303,13 @@ struct InputRouter: Sendable {
             cancelDrag()
         }
         if type == .keyDown && flags.contains([.maskControl, .maskAlternate]) {
-            if shortcuts.contains(code) { return true }
             if shortcut(key, flags: flags, now: now) {
-                shortcuts.insert(code)
+                heldKeys[code] = .consumed
                 return true
             }
         }
         guard route.destination != local else { return false }
-        if up {
-            // A key pressed before the handoff still belongs to the local app.
-            guard forwarded.remove(code) != nil else { return false }
-        } else {
-            forwarded.insert(code)
-        }
+        heldKeys[code] = .forwarded(key)
         submit(.send(key.packet(to: route.destination)))
         return route.remote
     }

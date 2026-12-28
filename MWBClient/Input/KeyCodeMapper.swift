@@ -1,10 +1,17 @@
 import Foundation
 
-enum KeyCodeMapper {
+enum KeyboardLayout: String, Codable { case us, abnt2 }
+
+struct KeyboardSource: Sendable {
+    var layout = KeyboardLayout.us
+    var punctuation: [Character: UInt16] = [:]
+}
+
+struct KeyCodeMapper: Sendable {
     // Windows VK codes: https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes
     // macOS keycodes: CGKeyCode values from Events.h
 
-    private static let vkToMac: [UInt16: UInt16] = [
+    private static let standard: [UInt16: UInt16] = [
         // Letters
         0x41: 0x00,  // A
         0x42: 0x0B,  // B
@@ -60,13 +67,10 @@ enum KeyCodeMapper {
         0x7B: 0x6F,  // F12
 
         // Modifiers
-        0x10: 0x38,  // VK_SHIFT -> Shift (left)
         0xA0: 0x38,  // VK_LSHIFT -> Shift
         0xA1: 0x3C,  // VK_RSHIFT -> Right Shift
-        0x11: 0x3B,  // VK_CONTROL -> Control (left)
         0xA2: 0x3B,  // VK_LCONTROL -> Control
         0xA3: 0x3E,  // VK_RCONTROL -> Right Control
-        0x12: 0x3A,  // VK_MENU -> Option
         0xA4: 0x3A,  // VK_LMENU -> Option
         0xA5: 0x3D,  // VK_RMENU -> Right Option
 
@@ -122,23 +126,62 @@ enum KeyCodeMapper {
         0x69: 0x5C,  // VK_NUMPAD9
     ]
 
-    // Generic VK aliases are receive-only. A physical modifier always has a side.
-    private static let macToVK = Dictionary(
-        uniqueKeysWithValues:
-            vkToMac.filter { ![0x10, 0x11, 0x12].contains($0.key) }.map { ($0.value, $0.key) })
+    private static let reverse = Dictionary(uniqueKeysWithValues: standard.map { ($0.value, $0.key) })
+    private let toMac: [UInt16: UInt16]
+    private let toWindows: [UInt16: UInt16]
 
-    static func vkToMacOS(_ key: KeyboardData) -> UInt16? {
-        if key.vkCode == 0x0D && key.isExtended { return 0x4C }
-        if key.vkCode == 0x11 && key.isExtended { return 0x3E }
-        if key.vkCode == 0x12 && key.isExtended { return 0x3D }
-        return vkToMac[key.vkCode]
+    init(layout: KeyboardLayout? = nil, source: KeyboardSource = KeyboardSource()) {
+        var incoming = Self.standard
+        var outgoing = Self.reverse
+        // The dedicated Brazilian VKs are unambiguous even on a US Mac.
+        let slash = source.punctuation["/"] ?? 0x2C
+        incoming[0xC1] = slash
+        incoming[0xC2] = 0x41
+        if (layout ?? source.layout) == .abnt2 {
+            // Apple's ABNT2 and Brazilian Pro place these symbols on different keys.
+            let symbols: [(UInt16, UInt16)] = [
+                (0xBF, source.punctuation[";"] ?? 0x29),
+                (0xDD, source.punctuation["["] ?? 0x21),
+                (0xDC, source.punctuation["]"] ?? 0x1E),
+                (0xE2, source.punctuation["\\"] ?? 0x2A),
+                (0xC1, slash), (0xC2, 0x41),
+            ]
+            for (vk, code) in symbols {
+                incoming[vk] = code
+                outgoing[code] = vk
+            }
+        }
+        toMac = incoming
+        toWindows = outgoing
     }
 
-    static func key(_ code: UInt16, released: Bool) -> KeyboardData? {
-        guard let vk = code == 0x4C ? UInt16(0x0D) : macToVK[code] else { return nil }
+    func macKey(_ key: WindowsKey) -> UInt16? {
+        if key.keypadEnter { return 0x4C }
+        return toMac[key.vk]
+    }
+
+    func key(_ code: UInt16) -> KeyboardData? {
+        guard let vk = code == 0x4C ? UInt16(0x0D) : toWindows[code] else { return nil }
         let extended = [
             0x3E, 0x3D, 0x36, 0x37, 0x4C, 0x4B, 0x72, 0x73, 0x74, 0x75, 0x77, 0x79, 0x7B, 0x7C, 0x7D, 0x7E,
         ].contains(code)
-        return KeyboardData(vkCode: vk, flags: (released ? 0x80 : 0) | (extended ? 1 : 0))
+        return KeyboardData(vkCode: vk, flags: extended ? LLKHFFlag.extended.rawValue : 0)
+    }
+}
+
+/// Windows can report the same modifier using a generic or a side-specific VK.
+struct WindowsKey: Hashable, Sendable {
+    let vk: UInt16
+    let keypadEnter: Bool
+
+    init(_ key: KeyboardData) {
+        keypadEnter = key.vkCode == 0x0D && key.isExtended
+        vk =
+            switch key.vkCode {
+            case 0x10: 0xA0
+            case 0x11: key.isExtended ? 0xA3 : 0xA2
+            case 0x12: key.isExtended ? 0xA5 : 0xA4
+            default: key.vkCode
+            }
     }
 }

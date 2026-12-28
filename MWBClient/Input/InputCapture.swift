@@ -9,13 +9,15 @@ enum InputDisposition: Equatable {
 
 enum CapturedInput: Sendable {
     case interrupted
-    case key(CGEventType, UInt16, CGEventFlags)
+    case key(CGEventType, UInt16, CGEventFlags, repeatKey: Bool = false)
     case mouse(PointerSample)
 
     init(_ type: CGEventType, _ event: CGEvent) {
         switch type {
         case .keyDown, .keyUp, .flagsChanged:
-            self = .key(type, UInt16(event.getIntegerValueField(.keyboardEventKeycode)), event.flags)
+            self = .key(
+                type, UInt16(event.getIntegerValueField(.keyboardEventKeycode)), event.flags,
+                repeatKey: type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         default:
             self = .mouse(PointerSample(type, event))
         }

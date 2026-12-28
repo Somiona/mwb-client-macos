@@ -9,6 +9,7 @@ import Foundation
             inbox: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(
                 "receive"))
         let node = NetworkManager(config, layout: Layout(["MAC"]))
+        let keyboard = KeyCodeMapper()
         try await node.start()
         var peer: Machine?
         var receivedB = false
@@ -23,6 +24,8 @@ import Foundation
                     return
                 }
                 peer = peers.first
+            case .packet(let sender, let packet) where transferred && packet.packageType == .keyboard:
+                node.submit(.send(KeyboardData(from: packet).packet(to: sender.id)))
             case .packet(_, let packet) where packet.packageType == .keyboard:
                 guard KeyboardData(from: packet).vkCode == 0x42 else { throw WireError.invalidMessage }
                 receivedB = true
@@ -31,7 +34,7 @@ import Foundation
                 guard receivedB, let peer, text.plain == String(repeating: "你好🌏", count: 25000) else {
                     throw WireError.invalidTransfer
                 }
-                let control = KeyCodeMapper.key(0x3B, released: false)!
+                let control = keyboard.key(0x3B)!
                 node.submit(.send(control.packet(to: peer.id)))
                 node.submit(.clipboard(.switched(peer.id)))
             case .transfer(.failed):
@@ -53,7 +56,7 @@ import Foundation
             case .transfer(.sent):
                 guard let peer else { throw WireError.closed }
                 transferred = true
-                node.submit(.send(KeyCodeMapper.key(0x3B, released: true)!.packet(to: peer.id)))
+                node.submit(.send(keyboard.key(0x3B)!.release.packet(to: peer.id)))
             case .failure(let message):
                 print(message)
                 throw WireError.closed

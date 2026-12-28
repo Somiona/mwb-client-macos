@@ -7,7 +7,6 @@ reference/
 crypto-test/
 
 .claude/
-Package.swift
 CLAUDE.md
 
 .worktrees/
