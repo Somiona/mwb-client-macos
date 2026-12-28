@@ -1,191 +1,163 @@
-import Foundation
 import Compression
-import os.log
+import Foundation
 
-/// Encodes and decodes clipboard data (text and images) into MWB protocol packets.
-///
-/// Matches the PowerToys MWB protocol exactly:
-/// - Each chunk uses the full 48-byte data field for payload (no sequence number overhead)
-/// - Ordering is guaranteed by TCP stream delivery (no per-chunk sequence numbers)
-/// - Text is Deflate-compressed before chunking (matching PowerToys behavior)
-/// - ClipboardDataEnd (type 76) signals end of stream with no extra payload
+struct ClipboardPolicy: Sendable, Equatable, Codable {
+    var enabled = true
+    var images = true
+    var files = true
+    var screenshots = false
+
+    func permits(_ kind: ContentKind) -> Bool {
+        enabled && (kind == .text || (kind == .image && images) || (kind == .file && files))
+    }
+}
+
+enum ContentKind: Sendable { case text, image, file }
+enum ClipboardAction: UInt32, Sendable { case paste, desktop, capture }
+
+struct ClipboardText: Equatable, Sendable {
+    var plain: String?
+    var rtf: String?
+    var html: String?
+
+    init(plain: String? = nil, rtf: String? = nil, html: String? = nil) {
+        self.plain = plain
+        self.rtf = rtf
+        self.html = html
+    }
+
+    private static let separator = "{4CFF57F7-BEDD-43d5-AE8F-27A61E886F2F}"
+
+    func encoded() throws -> Data {
+        let parts = [("TXT", plain), ("RTF", rtf), ("HTM", html.map(Self.windowsHTML))]
+        let text = parts.compactMap { tag, value in
+            value.map { tag + $0 + Self.separator }
+        }.joined()
+        guard !text.isEmpty, text.utf16.count <= 20 * 1024 * 1024 else { throw WireError.oversized }
+        return try ClipboardCodec.deflate(text.data(using: .utf16LittleEndian)!)
+    }
+
+    init(compressed: Data) throws {
+        let data = try ClipboardCodec.inflate(compressed)
+        guard let text = String(data: data, encoding: .utf16LittleEndian), !text.isEmpty else {
+            throw WireError.invalidTransfer
+        }
+        let sections = text.components(separatedBy: Self.separator)
+        if sections.count == 1 {
+            plain = text
+            return
+        }
+        for section in sections.dropLast() {
+            let value = String(section.dropFirst(3))
+            switch section.prefix(3) {
+            case "TXT": plain = value
+            case "RTF": rtf = value
+            case "HTM":
+                if let marker = value.range(of: "<!--StartFragment-->"),
+                    let end = value.range(of: "<!--EndFragment-->", range: marker.upperBound..<value.endIndex)
+                {
+                    html = String(value[marker.upperBound..<end.lowerBound])
+                } else {
+                    html = value
+                }
+            default: break
+            }
+        }
+        guard plain != nil || rtf != nil || html != nil else { throw WireError.invalidTransfer }
+    }
+
+    private static func windowsHTML(_ html: String) -> String {
+        let prefix = "<html><body><!--StartFragment-->"
+        let suffix = "<!--EndFragment--></body></html>"
+        let format =
+            "Version:1.0\r\nStartHTML:%010d\r\nEndHTML:%010d\r\nStartFragment:%010d\r\nEndFragment:%010d\r\n"
+        let start = String(format: format, 0, 0, 0, 0).utf8.count
+        let from = start + prefix.utf8.count
+        let to = from + html.utf8.count
+        return String(format: format, start, to + suffix.utf8.count, from, to) + prefix + html + suffix
+    }
+}
+
 enum ClipboardCodec {
+    static let inlineLimit = 1024 * 1024
+    static let imageLimit = 50 * 1024 * 1024
+    static let fileLimit = 100 * 1024 * 1024
 
-    // MARK: - Encode Text
-
-    /// Encodes a string into a sequence of MWB clipboard packets.
-    ///
-    /// The string is converted to UTF-16 LE bytes (matching PowerToys Encoding.Unicode),
-    /// then Deflate-compressed, then split into 48-byte chunks wrapped in
-    /// ClipboardText (124) packets. A final ClipboardDataEnd (76) packet
-    /// signals the end of the stream.
-    static func encodeText(_ string: String) -> [MWBPacket] {
-        let utf16Data = string.data(using: .utf16LittleEndian) ?? Data()
-        let compressed = compressData(utf16Data)
-        return encodeRawChunks(compressed, packetType: .clipboardText)
+    static func deflate(_ data: Data) throws -> Data {
+        try transform(data, operation: COMPRESSION_STREAM_ENCODE)
     }
 
-    // MARK: - Decode Text
-
-    /// Decodes text from a sequence of MWB clipboard packets.
-    ///
-    /// Extracts ClipboardText (124) data chunks, reassembles them,
-    /// decompresses, and decodes from UTF-16 LE back to a String.
-    static func decodeText(from packets: [MWBPacket]) -> String? {
-        let chunks = extractChunks(from: packets, expectedType: .clipboardText)
-        guard !chunks.isEmpty else {
-            mwbWarning(MWBLog.clipboard, "ClipboardCodec: no text chunks found in \(packets.count) packets")
-            return nil
-        }
-        let assembled = reassemble(chunks: chunks)
-        guard !assembled.isEmpty else { return nil }
-        let decompressed = decompressData(assembled)
-        guard let text = String(data: decompressed, encoding: .utf16LittleEndian) else {
-            mwbError(MWBLog.clipboard, "ClipboardCodec: failed to decode UTF-16 LE text (\(decompressed.count) bytes)")
-            return nil
-        }
-        return text
+    static func inflate(_ data: Data) throws -> Data {
+        try transform(data, operation: COMPRESSION_STREAM_DECODE)
     }
 
-    // MARK: - Encode Image
-
-    /// Encodes raw image data into a sequence of MWB clipboard packets.
-    ///
-    /// The raw bytes are split into 48-byte chunks wrapped in
-    /// ClipboardImage (125) packets. A final ClipboardDataEnd (76) packet
-    /// signals the end of the stream. Images are sent uncompressed
-    /// (matching PowerToys behavior).
-    static func encodeImage(_ data: Data) -> [MWBPacket] {
-        encodeRawChunks(data, packetType: .clipboardImage)
-    }
-
-    // MARK: - Decode Image
-
-    /// Decodes image data from a sequence of MWB clipboard packets.
-    ///
-    /// Extracts ClipboardImage (125) data chunks and reassembles them
-    /// into the original raw image data.
-    static func decodeImage(from packets: [MWBPacket]) -> Data? {
-        let chunks = extractChunks(from: packets, expectedType: .clipboardImage)
-        guard !chunks.isEmpty else {
-            mwbWarning(MWBLog.clipboard, "ClipboardCodec: no image chunks found in \(packets.count) packets")
-            return nil
-        }
-        let assembled = reassemble(chunks: chunks)
-        guard !assembled.isEmpty else { return nil }
-        return assembled
-    }
-
-    // MARK: - Internal
-
-    /// Splits raw data into 48-byte chunks and creates packets of the given type.
-    /// Appends a ClipboardDataEnd packet after all chunks.
-    private static func encodeRawChunks(_ data: Data, packetType: PackageType) -> [MWBPacket] {
-        let payloadSize = MWBConstants.dataFieldSize // 48
-        var packets: [MWBPacket] = []
-
-        if data.isEmpty {
-            var packet = MWBPacket()
-            packet.packageType = packetType
-            packet.des = MWBConstants.broadcastDestination
-            packets.append(packet)
-        } else {
-            var offset = 0
-            while offset < data.count {
-                let end = min(offset + payloadSize, data.count)
-                let chunk = data[offset..<end]
-
-                var packet = MWBPacket()
-                packet.packageType = packetType
-                packet.des = MWBConstants.broadcastDestination
-
-                var dataField = Data(count: payloadSize)
-                dataField.replaceSubrange(0..<chunk.count, with: chunk)
-                packet.data = dataField
-
-                packets.append(packet)
-                offset = end
+    private static func transform(_ input: Data, operation: compression_stream_operation) throws -> Data {
+        guard !input.isEmpty else { throw WireError.invalidTransfer }
+        let size = 65536
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
+        defer { buffer.deallocate() }
+        return try input.withUnsafeBytes { bytes in
+            var stream = compression_stream(
+                dst_ptr: buffer, dst_size: size,
+                src_ptr: bytes.bindMemory(to: UInt8.self).baseAddress!, src_size: input.count, state: nil)
+            guard compression_stream_init(&stream, operation, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                throw WireError.invalidTransfer
             }
-        }
-
-        // ClipboardDataEnd (type 76): receiver sees this and stops reading.
-        var endPacket = MWBPacket()
-        endPacket.packageType = .clipboardDataEnd
-        endPacket.des = MWBConstants.broadcastDestination
-        packets.append(endPacket)
-
-        return packets
-    }
-
-    /// Extracts data payloads from packets matching the expected type.
-    /// Skips ClipboardDataEnd and any other non-matching types.
-    private static func extractChunks(from packets: [MWBPacket], expectedType: PackageType) -> [Data] {
-        var chunks: [Data] = []
-        for packet in packets {
-            guard let ptype = packet.packageType else { continue }
-            guard ptype == expectedType else { continue }
-            chunks.append(packet.data)
-        }
-        return chunks
-    }
-
-    /// Concatenates chunk data payloads into a single buffer.
-    private static func reassemble(chunks: [Data]) -> Data {
-        var result = Data()
-        for chunk in chunks {
-            result.append(chunk)
-        }
-        return result
-    }
-
-    // MARK: - Compression (raw Deflate via Apple Compression, matching .NET DeflateStream)
-
-    /// Compresses data using raw Deflate (RFC 1951), matching .NET DeflateStream.
-    /// Apple's COMPRESSION_ZLIB produces raw Deflate output (RFC 1951) per Apple docs.
-    private static func compressData(_ data: Data) -> Data {
-        guard !data.isEmpty else { return Data() }
-
-        let outputSize = max(data.count * 2, 4096)
-        let outputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: outputSize)
-        defer { outputBuffer.deallocate() }
-
-        return data.withUnsafeBytes { inputPtr in
-            guard let inputBase = inputPtr.bindMemory(to: UInt8.self).baseAddress else { return Data() }
-            let result = compression_encode_buffer(
-                outputBuffer, outputSize,
-                inputBase, data.count,
-                nil,
-                COMPRESSION_ZLIB
-            )
-            guard result > 0 else {
-                mwbError(MWBLog.clipboard, "ClipboardCodec: compression failed for \(data.count) bytes input")
-                return Data()
-            }
-            return Data(bytes: outputBuffer, count: result)
+            defer { compression_stream_destroy(&stream) }
+            stream.src_ptr = bytes.bindMemory(to: UInt8.self).baseAddress!
+            stream.src_size = input.count
+            var output = Data()
+            repeat {
+                stream.dst_ptr = buffer
+                stream.dst_size = size
+                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                guard status != COMPRESSION_STATUS_ERROR else { throw WireError.invalidTransfer }
+                let count = size - stream.dst_size
+                guard output.count + count <= imageLimit else { throw WireError.oversized }
+                output.append(buffer, count: count)
+                if status == COMPRESSION_STATUS_END { return output }
+                guard count > 0 else { throw WireError.invalidTransfer }
+            } while true
         }
     }
+}
 
-    /// Decompresses raw Deflate data (RFC 1951), matching .NET DeflateStream.
-    private static func decompressData(_ data: Data) -> Data {
-        guard !data.isEmpty else { return Data() }
+struct InlineClipboard {
+    private var bytes = Data()
+    private var type: PackageType?
 
-        let outputSize = max(data.count * 4, 65_536)
-        let outputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: outputSize)
-        defer { outputBuffer.deallocate() }
+    mutating func append(_ packet: MWBPacket) throws {
+        guard type == nil || type == packet.packageType,
+            bytes.count < ClipboardCodec.inlineLimit
+        else { throw WireError.invalidTransfer }
+        type = packet.packageType
+        bytes.append(packet.data)
+    }
 
-        return data.withUnsafeBytes { inputPtr in
-            guard let inputBase = inputPtr.bindMemory(to: UInt8.self).baseAddress else { return Data() }
-            let result = compression_decode_buffer(
-                outputBuffer, outputSize,
-                inputBase, data.count,
-                nil,
-                COMPRESSION_ZLIB
-            )
-            guard result > 0 else {
-                mwbError(MWBLog.clipboard, "ClipboardCodec: decompression failed for \(data.count) bytes input")
-                return Data()
-            }
-            return Data(bytes: outputBuffer, count: result)
+    mutating func finish() -> ClipboardContent? {
+        defer { self = InlineClipboard() }
+        guard let type else { return nil }
+        return type == .clipboardText ? .text(bytes) : .image(bytes)
+    }
+}
+
+enum ClipboardContent: Sendable {
+    case text(Data)
+    case image(Data)
+    case file(URL)
+
+    var kind: ContentKind {
+        switch self {
+        case .text: .text
+        case .image: .image
+        case .file: .file
+        }
+    }
+    var inline: (PackageType, Data)? {
+        switch self {
+        case .text(let bytes) where bytes.count <= ClipboardCodec.inlineLimit: (.clipboardText, bytes)
+        case .image(let bytes) where bytes.count <= ClipboardCodec.inlineLimit: (.clipboardImage, bytes)
+        default: nil
         }
     }
 }

@@ -1,257 +1,139 @@
 import AppKit
-import CoreGraphics
-import os.log
 
-/// Injects mouse and keyboard events into macOS via CGEvent.
-///
-/// Maps MWB virtual desktop coordinates (0-65535) to local NSScreen
-/// coordinates and posts events at the HID event tap level.
-///
-/// Usage is expected from a single callback path (NetworkManager / ServerListener
-/// receive pump), so no internal synchronization is required.
-final class InputInjection {
+enum PointerAction: Equatable {
+    case move(CGPoint)
+    case button(Int, Bool)
+    case scroll(Int32, Bool)
 
-    // MARK: - State
-
-    /// Last mapped screen position, tracked for delta calculation.
-    private var lastPosition: CGPoint = .zero
-
-    /// Whether we have ever received a mouse event. The first event
-    /// after a crossing should warp the cursor to the target position
-    /// rather than posting a relative delta.
-    private var needsWarp = true
-
-    /// PowerToys MOVE_MOUSE_RELATIVE threshold. When |X| and |Y| both
-    /// exceed this value, coordinates represent a relative pixel offset.
-    private static let moveMouseRelative: Int32 = 100_000
-
-    // MARK: - Coordinate mapping
-
-    /// Returns the main display bounds in Quartz (top-left origin) coordinates.
-    /// CGEvent uses Quartz coordinates, not NSScreen (bottom-left origin).
-    var screenBoundsProvider: () -> CGRect = { NSScreen.fullDesktopBounds }
-    
-    private var mainScreenBounds: CGRect {
-        screenBoundsProvider()
-    }
-
-    /// Maps an MWB virtual desktop coordinate (0-65535) to a Quartz screen point.
-    ///
-    /// Both MWB and Quartz use top-left origin, so no Y-flip is needed.
-    func mapVirtualToScreen(x: Int32, y: Int32) -> CGPoint {
-        let bounds = mainScreenBounds
-        let max = CGFloat(MWBConstants.virtualDesktopMax)
-
-        let screenX = bounds.minX + (CGFloat(x) / max) * bounds.width
-        let screenY = bounds.minY + (CGFloat(y) / max) * bounds.height
-
-        return CGPoint(x: screenX, y: screenY)
-    }
-
-    // MARK: - Cursor warping
-
-    /// Moves the cursor to an absolute position without generating events.
-    ///
-    /// Should be called once on the first mouse packet after a crossing
-    /// to snap the cursor to the correct entry position.
-    func warpCursor(to point: CGPoint) {
-        CGWarpMouseCursorPosition(point)
-        lastPosition = point
-        needsWarp = false
-    }
-
-    // MARK: - Mouse injection
-
-    /// Injects a mouse event based on MWB MouseData.
-    ///
-    /// Handles movement, button clicks, and scroll wheel events.
-    /// On the first packet after a crossing, the cursor is warped to
-    /// the target position instead of posting a relative move.
-    func injectMouse(_ data: MouseData) {
-        guard let message = data.wmMessage else {
-            mwbWarning(MWBLog.input, "Inject mouse: unknown WM message")
-            return
-        }
-
-        // Detect relative mouse coordinates (PowerToys MoveMouseRelatively).
-        // When |X| and |Y| both exceed the threshold, extract pixel deltas.
-        if abs(data.x) >= Self.moveMouseRelative && abs(data.y) >= Self.moveMouseRelative {
-            let dx = data.x >= 0 ? data.x - Self.moveMouseRelative : data.x + Self.moveMouseRelative
-            let dy = data.y >= 0 ? data.y - Self.moveMouseRelative : data.y + Self.moveMouseRelative
-            handleRelativeMove(dx: CGFloat(dx), dy: CGFloat(dy))
-            return
-        }
-
-        mwbDebug(MWBLog.input, "Inject mouse: \(String(describing: message)) at (\(data.x), \(data.y))")
-
-        let target = mapVirtualToScreen(x: data.x, y: data.y)
-
+    init?(_ data: MouseData, at position: CGPoint, desktop: Desktop) {
+        guard let message = data.wmMessage else { return nil }
         switch message {
         case .mouseMove:
-            handleMouseMove(to: target)
-        case .lButtonDown:
-            postMouseButtonEvent(.leftMouseDown, at: target)
-        case .lButtonUp:
-            postMouseButtonEvent(.leftMouseUp, at: target)
-        case .rButtonDown:
-            postMouseButtonEvent(.rightMouseDown, at: target)
-        case .rButtonUp:
-            postMouseButtonEvent(.rightMouseUp, at: target)
-        case .mButtonDown:
-            postMouseButtonEvent(.otherMouseDown, at: target, button: .center)
-        case .mButtonUp:
-            postMouseButtonEvent(.otherMouseUp, at: target, button: .center)
-        case .mouseWheel:
-            handleScrollWheel(delta: data.wheelDelta, at: target, horizontal: false)
-        case .mouseHWheel:
-            handleScrollWheel(delta: data.wheelDelta, at: target, horizontal: true)
+            if let delta = data.relativeDelta {
+                self = .move(CGPoint(x: position.x + delta.x, y: position.y + delta.y))
+            } else {
+                self = .move(desktop.quartz(data.location.clamped))
+            }
+        case .mouseWheel, .mouseHWheel: self = .scroll(data.wheelDelta, message == .mouseHWheel)
+        case .lButtonDown, .lButtonUp: self = .button(0, message == .lButtonDown)
+        case .rButtonDown, .rButtonUp: self = .button(1, message == .rButtonDown)
+        case .mButtonDown, .mButtonUp: self = .button(2, message == .mButtonDown)
+        case .xButtonDown, .xButtonUp: self = .button(data.wheelDelta == 1 ? 3 : 4, message == .xButtonDown)
+        }
+    }
+}
+
+@MainActor
+final class InputInjection {
+    private var downKeys = Set<CGKeyCode>()
+    private var buttons = Set<Int>()
+    private var lastClick: (Int, CGPoint, Date, Int)?
+    private var cursor: NSPanel?
+
+    private var flags: CGEventFlags {
+        downKeys.reduce(into: CGEventFlags()) { flags, code in
+            switch code {
+            case 0x37, 0x36: flags.insert(.maskCommand)
+            case 0x3B, 0x3E: flags.insert(.maskControl)
+            case 0x3A, 0x3D: flags.insert(.maskAlternate)
+            case 0x38, 0x3C: flags.insert(.maskShift)
+            default: break
+            }
         }
     }
 
-    // MARK: - Mouse helpers
-
-    private func handleMouseMove(to target: CGPoint) {
-        if needsWarp {
-            warpCursor(to: target)
-            return
-        }
-
-        let dx = target.x - lastPosition.x
-        let dy = target.y - lastPosition.y
-
-        guard let event = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: target,
-            mouseButton: .left
-        ) else {
-            mwbError(MWBLog.input, "Failed to create mouse move CGEvent")
-            return
-        }
-
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
-        event.post(tap: .cghidEventTap)
-
-        lastPosition = target
+    func key(_ data: KeyboardData) {
+        guard let code = KeyCodeMapper.vkToMacOS(data) else { return }
+        keyboard(code, down: !data.isKeyUp)
     }
 
-    private func handleRelativeMove(dx: CGFloat, dy: CGFloat) {
-        // Get current cursor position for the event location
-        let current = NSEvent.mouseLocation
-        // Convert from AppKit (bottom-left) to Quartz (top-left) coordinates
-        let screen_height = mainScreenBounds.height
-        let location = CGPoint(x: current.x, y: screen_height - current.y)
-        let target = CGPoint(x: location.x + dx, y: location.y + dy)
-
-        guard let event = CGEvent(
-            mouseEventSource: nil,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: target,
-            mouseButton: .left
-        ) else {
-            mwbError(MWBLog.input, "Failed to create relative mouse CGEvent")
-            return
-        }
-
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy))
-        event.post(tap: .cghidEventTap)
-
-        lastPosition = target
+    private func keyboard(_ code: CGKeyCode, down: Bool) {
+        let repeated = down && downKeys.contains(code)
+        if down { downKeys.insert(code) } else { downKeys.remove(code) }
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+        event?.flags = flags
+        event?.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
+        event?.postRemote()
     }
 
-    private func postMouseButtonEvent(
-        _ type: CGEventType,
-        at location: CGPoint,
-        button: CGMouseButton = .left
-    ) {
-        // Warp to target if this is the first event after crossing
-        if needsWarp {
-            warpCursor(to: location)
+    func perform(_ action: PointerAction, draw: Bool) {
+        switch action {
+        case .move(let point):
+            let button = buttons.min()
+            let type: CGEventType =
+                switch button {
+                case 0: .leftMouseDragged
+                case 1: .rightMouseDragged
+                case nil: .mouseMoved
+                default: .otherMouseDragged
+                }
+            let current = CGPoint.pointer
+            let event = mouse(type, button ?? 0, point)
+            event?.setIntegerValueField(.mouseEventDeltaX, value: Int64(point.x - current.x))
+            event?.setIntegerValueField(.mouseEventDeltaY, value: Int64(point.y - current.y))
+            event?.postRemote()
+            if draw { drawCursor(at: point) } else { cursor?.orderOut(nil) }
+        case .button(let number, let down):
+            if down { buttons.insert(number) } else { buttons.remove(number) }
+            let type: CGEventType =
+                switch number {
+                case 0: down ? .leftMouseDown : .leftMouseUp
+                case 1: down ? .rightMouseDown : .rightMouseUp
+                default: down ? .otherMouseDown : .otherMouseUp
+                }
+            let point = CGPoint.pointer
+            if down {
+                let now = Date()
+                let count =
+                    lastClick.map { previous in
+                        previous.0 == number && now.timeIntervalSince(previous.2) < NSEvent.doubleClickInterval
+                            && hypot(previous.1.x - point.x, previous.1.y - point.y) < 5 ? previous.3 + 1 : 1
+                    } ?? 1
+                lastClick = (number, point, now, count)
+            }
+            let event = mouse(type, number, point)
+            event?.setIntegerValueField(.mouseEventClickState, value: Int64(lastClick?.3 ?? 1))
+            event?.postRemote()
+        case .scroll(let delta, let horizontal):
+            let value = delta / 3
+            let event = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: horizontal ? 2 : 1,
+                wheel1: horizontal ? 0 : value, wheel2: horizontal ? -value : 0, wheel3: 0)
+            event?.flags = flags
+            event?.postRemote()
         }
-
-        guard let event = CGEvent(
-            mouseEventSource: nil,
-            mouseType: type,
-            mouseCursorPosition: location,
-            mouseButton: button
-        ) else {
-            mwbError(MWBLog.input, "Failed to create mouse button CGEvent")
-            return
-        }
-
-        // For middle button, set the mouse button number
-        if button == .center {
-            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.rawValue))
-        }
-
-        event.post(tap: .cghidEventTap)
-        lastPosition = location
     }
 
-    private func handleScrollWheel(delta: Int32, at location: CGPoint, horizontal: Bool) {
-        if needsWarp {
-            warpCursor(to: location)
-        }
-
-        // MWB sends +/-120 per notch (WHEEL_DELTA). Convert to pixel scroll.
-        // macOS convention: positive = scroll up / scroll left.
-        // WHEEL_DELTA positive in MWB = scroll away from user = scroll up (negative Y in macOS).
-        let pixelDelta = Int32(CGFloat(delta) / 120.0 * 3.0)
-
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: nil,
-            units: .pixel,
-            wheelCount: 1,
-            wheel1: horizontal ? pixelDelta : -pixelDelta,
-            wheel2: 0,
-            wheel3: 0
-        ) else {
-            mwbError(MWBLog.input, "Failed to create scroll wheel CGEvent")
-            return
-        }
-
-        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 0)
-        event.post(tap: .cghidEventTap)
+    private func mouse(_ type: CGEventType, _ button: Int, _ point: CGPoint) -> CGEvent? {
+        let event = CGEvent(
+            mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
+            mouseButton: CGMouseButton(rawValue: UInt32(button)) ?? .center)
+        event?.flags = flags
+        event?.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+        return event
     }
 
-    // MARK: - Keyboard injection
-
-    /// Injects a keyboard event based on MWB KeyboardData.
-    ///
-    /// Maps the Windows VK code to a macOS keycode via ``KeyCodeMapper``
-    /// and posts a key down or key up event. Unmapped VK codes are silently
-    /// ignored.
-    func injectKeyboard(_ data: KeyboardData) {
-        guard let macOSKeycode = KeyCodeMapper.vkToMacOS(vkCode: data.vkCode) else {
-            mwbDebug(MWBLog.input, "Inject keyboard: unmapped VK code \(data.vkCode)")
-            return
-        }
-
-        guard let event = CGEvent(
-            keyboardEventSource: nil,
-            virtualKey: macOSKeycode,
-            keyDown: !data.isKeyUp
-        ) else {
-            mwbError(MWBLog.input, "Failed to create keyboard CGEvent for keycode \(macOSKeycode)")
-            return
-        }
-
-        // Set the keycode explicitly (redundant with virtualKey but ensures correctness)
-        event.setIntegerValueField(.keyboardEventKeycode, value: Int64(macOSKeycode))
-
-        event.post(tap: .cghidEventTap)
-    }
-
-    // MARK: - Reset
-
-    /// Resets the injection state.
-    ///
-    /// Should be called when a crossing ends or the connection is lost,
-    /// so the next incoming event will trigger a cursor warp.
     func reset() {
-        lastPosition = .zero
-        needsWarp = true
+        for key in downKeys { keyboard(key, down: false) }
+        for button in buttons { perform(.button(button, false), draw: false) }
+        lastClick = nil
+        cursor?.orderOut(nil)
+    }
+
+    private func drawCursor(at point: CGPoint) {
+        if cursor == nil {
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 24, height: 24),
+                styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.backgroundColor = .clear
+            panel.isOpaque = false
+            panel.ignoresMouseEvents = true
+            panel.level = .screenSaver
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.contentView = NSImageView(image: NSCursor.arrow.image)
+            cursor = panel
+        }
+        cursor?.setFrameTopLeftPoint(CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y))
+        cursor?.orderFrontRegardless()
     }
 }

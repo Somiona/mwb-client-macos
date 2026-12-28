@@ -9,11 +9,10 @@ struct MWBLog: Sendable {
 }
 
 extension MWBLog {
-    static let network    = MWBLog(logger: Logger(subsystem: "com.mwb.client", category: "Network"), category: "Network")
-    static let input      = MWBLog(logger: Logger(subsystem: "com.mwb.client", category: "Input"), category: "Input")
-    static let clipboard  = MWBLog(logger: Logger(subsystem: "com.mwb.client", category: "Clipboard"), category: "Clipboard")
-    static let coordinator = MWBLog(logger: Logger(subsystem: "com.mwb.client", category: "Coordinator"), category: "Coordinator")
-    static let crypto     = MWBLog(logger: Logger(subsystem: "com.mwb.client", category: "Crypto"), category: "Crypto")
+    static let network = MWBLog(
+        logger: Logger(subsystem: "com.mwb.client", category: "Network"), category: "Network")
+    static let coordinator = MWBLog(
+        logger: Logger(subsystem: "com.mwb.client", category: "Coordinator"), category: "Coordinator")
 }
 
 // MARK: - Log Entry Model
@@ -58,57 +57,16 @@ final class InMemoryLogStore {
     }
 }
 
-// MARK: - Wrapper logging functions
-
-func mwbDebug(_ log: MWBLog, _ message: @autoclosure () -> String) {
-    guard CachedSettings.debugLogging else { return }
-    let msg = message()
-    log.logger.debug("\(msg, privacy: .public)")
-    Task { @MainActor in
-        InMemoryLogStore.shared.append(LogEntry(
-            timestamp: Date(),
-            category: log.category,
-            level: .debug,
-            message: msg
-        ))
-    }
+@MainActor
+func mwbInfo(_ log: MWBLog, _ message: String) {
+    log.logger.info("\(message, privacy: .private)")
+    InMemoryLogStore.shared.append(
+        LogEntry(timestamp: Date(), category: log.category, level: .info, message: message))
 }
 
-func mwbInfo(_ log: MWBLog, _ message: @autoclosure () -> String) {
-    let msg = message()
-    log.logger.info("\(msg, privacy: .public)")
-    Task { @MainActor in
-        InMemoryLogStore.shared.append(LogEntry(
-            timestamp: Date(),
-            category: log.category,
-            level: .info,
-            message: msg
-        ))
-    }
-}
-
-func mwbWarning(_ log: MWBLog, _ message: @autoclosure () -> String) {
-    let msg = message()
-    log.logger.warning("\(msg, privacy: .public)")
-    Task { @MainActor in
-        InMemoryLogStore.shared.append(LogEntry(
-            timestamp: Date(),
-            category: log.category,
-            level: .warning,
-            message: msg
-        ))
-    }
-}
-
-func mwbError(_ log: MWBLog, _ message: @autoclosure () -> String) {
-    let msg = message()
-    log.logger.error("\(msg, privacy: .public)")
-    Task { @MainActor in
-        InMemoryLogStore.shared.append(LogEntry(
-            timestamp: Date(),
-            category: log.category,
-            level: .error,
-            message: msg
-        ))
-    }
+@MainActor
+func mwbWarning(_ log: MWBLog, _ message: String) {
+    log.logger.warning("\(message, privacy: .private)")
+    InMemoryLogStore.shared.append(
+        LogEntry(timestamp: Date(), category: log.category, level: .warning, message: message))
 }

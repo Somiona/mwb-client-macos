@@ -34,16 +34,18 @@ final class PowerManager {
             }
         }
 
-        // Reset the timer to release the assertion after 30 seconds of inactivity
+        // Allow the next minute-based Awake to renew the assertion.
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 65, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 self?.releaseAssertion()
             }
         }
     }
 
-    private func releaseAssertion() {
+    func releaseAssertion() {
+        timer?.invalidate()
+        timer = nil
         guard assertionID != 0 else { return }
 
         let result = IOPMAssertionRelease(assertionID)
@@ -53,7 +55,6 @@ final class PowerManager {
             logger.error("Failed to release power assertion: \(result)")
         }
         assertionID = 0
-        timer = nil
     }
 
     deinit {

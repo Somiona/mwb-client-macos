@@ -1,139 +1,205 @@
 import AppKit
-import Foundation
-import os.log
 
-/// Manages the Mouse Without Borders Drag & Drop protocol state machine.
-/// 
-/// This implementation uses a persistent invisible window on the shared edge
-/// to capture native macOS drag events.
 @MainActor
-final class DragDropManager: NSObject, NSDraggingDestination {
-    static let shared = DragDropManager()
-    
-    private let logger = Logger(subsystem: "com.mwb-client", category: "DragDrop")
-    private var dropWindow: NSWindow?
-    
-    // State machine variables
-    private var isDragging = false
-    private var isDropping = false
-    private var mouseDown = false
-    private var lastDragFile: String?
-    private var dropMachineID: MachineID?
-    
-    private override init() {
-        super.init()
-        setupDropWindow()
-    }
-    
-    private func setupDropWindow() {
-        // Create an invisible, always-on-top window.
-        // All NSWindow initialisation and property mutations are main-actor isolated;
-        // the @MainActor annotation on this class satisfies that requirement.
-        let window = NSWindow(
-            contentRect: .zero,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.level = .floating
-        window.ignoresMouseEvents = false // We need to catch drag events
-        window.registerForDraggedTypes([.fileURL, .string])
-        
-        self.dropWindow = window
-    }
-    
-    /// Called when the local mouse button is pressed/released.
-    func handleLocalMouseButton(down: Bool) {
-        self.mouseDown = down
-        if !down {
-            if isDragging {
-                isDragging = false
-                logger.info("Local drag ended")
-            }
-        }
-    }
-    
-    /// Called when the cursor crosses to the remote machine.
-    func handleCrossingToRemote() {
-        if mouseDown {
-            // Potential drag starting from Mac to Windows.
-            // In MWB protocol, the DESTINATION machine asks the SOURCE machine.
-            // So we wait for the remote to send ExplorerDragDrop.
-        }
-    }
-    
-    /// Called when receiving ExplorerDragDrop (Type 72) from remote.
-    /// Remote is asking if we are currently dragging a file.
-    func handleExplorerDragDropRequest(from machineID: MachineID) {
-        dropMachineID = machineID
-        guard mouseDown else { return }
-        
-        // Show the invisible window under the cursor to catch the drag
-        // Already on the main actor; no extra dispatch needed.
-        let mouseLocation = NSEvent.mouseLocation
-        self.dropWindow?.setFrame(NSRect(x: mouseLocation.x - 50, y: mouseLocation.y - 50, width: 100, height: 100), display: true)
-        self.dropWindow?.orderFrontRegardless()
-        // The window will now receive draggingEntered if a drag is in progress
-    }
-    
-    // MARK: - NSDraggingDestination
-    
-    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let pb = sender.draggingPasteboard
-        if let url = pb.readObjects(forClasses: [NSURL.self], options: nil)?.first as? URL {
-            lastDragFile = url.path
-            logger.info("Captured drag file: \(url.path)")
-            
-            // Step 06: Broadcast ClipboardDragDrop
-            // In our implementation, we'll notify the coordinator to send the packet
-            notifyDragDetected(path: url.path)
-            
-            // Hide the window once we have the file
-            dropWindow?.orderOut(nil)
-            return .copy
-        }
-        return []
-    }
-    
-    private var onDragDetected: ((String, MachineID?) -> Void)?
-    func setDragDetectedCallback(_ callback: @escaping (String, MachineID?) -> Void) {
-        self.onDragDetected = callback
-    }
-    
-    private func notifyDragDetected(path: String) {
-        isDragging = true
-        onDragDetected?(path, dropMachineID)
-    }
-    
-    /// Called when receiving ClipboardDragDrop (Type 70) from remote.
-    /// Remote is announcing they have a file ready for us to drop.
-    func handleRemoteDragAnnounced() {
-        isDropping = true
-        logger.info("Remote drag announced, entering drop mode")
-        // In drop mode, we wait for MouseUp to trigger the pull
+final class DragDropManager {
+    private let submit: (NodeCommand) -> Void
+    private var captureTarget: MachineID?
+    private var source: MachineID?
+    private var destination: MachineID?
+    private var file: URL?
+    private var provider: MachineID?
+    private var dropping: MachineID?
+    private var afterInspection: (() -> Void)?
+    private var cleanup: Task<Void, Never>?
+
+    init(submit: @escaping (NodeCommand) -> Void) {
+        self.submit = submit
     }
 
-    /// Called when receiving ClipboardDragDropEnd (Type 71) from remote.
-    func handleRemoteDragEnded() {
-        isDropping = false
-        isDragging = false
-        dropMachineID = nil
-        logger.info("Remote drag ended")
+    private lazy var panel: NSPanel = {
+        let panel = NSPanel(
+            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.hasShadow = false
+        panel.backgroundColor = .black.withAlphaComponent(0.01)
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let dropView = FileDropView()
+        dropView.registerForDraggedTypes([.fileURL])
+        dropView.accept = { [weak self] url in self?.capture(url) ?? false }
+        panel.contentView = dropView
+        return panel
+    }()
+
+    private lazy var indicator: NSPanel = {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 32, height: 32), styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.contentView = NSImageView(
+            image: NSImage(systemSymbolName: "doc.badge.plus", accessibilityDescription: "Drop on Desktop")!)
+        return panel
+    }()
+
+    func press(on machine: MachineID) {
+        cancel()
+        source = machine
     }
-    
-    /// Called when the remote mouse button is released on the Mac.
-    func handleRemoteMouseUp() {
-        if isDropping {
-            isDropping = false
-            logger.info("Drop detected, requesting remote clipboard")
-            // Trigger clipboard pull
-            NotificationCenter.default.post(name: .mwbTriggerClipboardPull, object: nil)
+
+    func crossing(to target: MachineID, local: MachineID) {
+        guard let source else { return }
+        if target == source {
+            stopCapture()
+            if file != nil { panel.orderOut(nil) }
+            submit(.clipboard(.cancelDrag))
+            hideDrop()
+            destination = nil
+        } else if source == local {
+            inspect(for: target)
+        } else if let provider {
+            if let destination, destination != local {
+                submit(.send(MWBPacket(.clipboardDragDropEnd, to: destination)))
+            }
+            hideDrop()
+            if target == local {
+                beginDrop(from: provider)
+            } else {
+                submit(.send(MWBPacket(.clipboardDragDropOperation, to: target)))
+            }
+            destination = target
+        } else {
+            submit(.send(MWBPacket(.explorerDragDrop, from: target, to: source)))
+            destination = target
         }
+    }
+
+    func inspect(for target: MachineID) {
+        if dropping != nil {
+            hideDrop()
+            submit(.send(MWBPacket(.clipboardDragDropOperation, to: target)))
+            return
+        }
+        guard source != nil else { return }
+        if destination != nil { submit(.clipboard(.cancelDrag)) }
+        destination = target
+        if let file {
+            placePanel()
+            submit(.clipboard(.drag(file, target)))
+            return
+        }
+        captureTarget = target
+        placePanel()
+        cleanup?.cancel()
+        cleanup = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled { stopCapture() }
+        }
+    }
+
+    private func placePanel() {
+        let p = NSEvent.mouseLocation
+        panel.setFrame(NSRect(x: p.x - 32, y: p.y - 32, width: 64, height: 64), display: true)
+        panel.orderFrontRegardless()
+    }
+
+    private func capture(_ url: URL) -> Bool {
+        if file == url { return true }
+        guard let target = captureTarget else { return false }
+        file = url
+        submit(.clipboard(.drag(url, target)))
+        // Keep the panel under the pointer until Finder has finished the drag.
+        endInspection()
+        return true
+    }
+
+    // A third machine can redirect a drop. The original broadcast identifies
+    // the file owner, while the directed operation identifies the destination.
+    func offer(from id: MachineID) { provider = id }
+
+    func beginDrop(from id: MachineID) {
+        dropping = provider ?? id
+        moveIndicator(to: .pointer)
+    }
+
+    func leaveScreen(_ release: @escaping () -> Void) {
+        hideDrop()
+        if captureTarget == nil { release() } else { afterInspection = release }
+    }
+
+    func moveIndicator(to point: CGPoint) {
+        guard dropping != nil else { return }
+        indicator.setFrameTopLeftPoint(
+            CGPoint(x: point.x + 12, y: CGDisplayBounds(CGMainDisplayID()).height - point.y))
+        indicator.orderFrontRegardless()
+    }
+
+    func hideDrop() {
+        if dropping != nil { indicator.orderOut(nil) }
+        dropping = nil
+    }
+
+    func release() {
+        if let dropping { submit(.clipboard(.drop(dropping))) }
+        if destination != nil { submit(.clipboard(.released)) }
+        clearDrag()
+    }
+
+    func cancel() {
+        if destination != nil { submit(.clipboard(.cancelDrag)) }
+        reset()
+    }
+
+    private func stopCapture() {
+        if captureTarget != nil { panel.orderOut(nil) }
+        endInspection()
+    }
+
+    private func endInspection() {
+        cleanup?.cancel()
+        cleanup = nil
+        captureTarget = nil
+        let release = afterInspection
+        afterInspection = nil
+        release?()
+    }
+
+    func reset() {
+        if file != nil { panel.orderOut(nil) }
+        clearDrag()
+    }
+
+    private func clearDrag() {
+        stopCapture()
+        hideDrop()
+        source = nil
+        file = nil
+        provider = nil
+        destination = nil
     }
 }
 
-extension Notification.Name {
-    static let mwbTriggerClipboardPull = Notification.Name("mwbTriggerClipboardPull")
+@MainActor
+private final class FileDropView: NSView {
+    var accept: ((URL) -> Bool)?
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let files =
+            sender.draggingPasteboard.readObjects(
+                forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        guard let files, files.count == 1, accept?(files[0]) == true else { return [] }
+        return .copy
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { true }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        // The file was already offered on entry. Copy keeps the original in Finder.
+        window?.orderOut(nil)
+        return true
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) { window?.orderOut(nil) }
 }

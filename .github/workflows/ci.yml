@@ -28,4 +28,12 @@ jobs:
 
             - name: Run Tests
               run: |
-                  xcodebuild test -project MWBClient.xcodeproj -scheme MWBClientTests -destination 'platform=macOS'
+                  xcodebuild test -project MWBClient.xcodeproj -scheme MWBClient -destination 'platform=macOS'
+
+            - name: Set up .NET for the PowerToys peer
+              uses: actions/setup-dotnet@v4
+              with:
+                  dotnet-version: "11.0.x"
+
+            - name: Test Swift against PowerToys
+              run: make interop

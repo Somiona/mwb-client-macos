@@ -1,318 +1,237 @@
 import Foundation
 import Observation
+import Security
 
-// MARK: - UserDefaults Keys
+enum EasyMouse: String, CaseIterable, Codable { case enabled, control, shift, disabled }
 
-private enum SettingsKey {
-    static let windowsIP = "settings.windowsIP"
-    static let securityKey = "settings.securityKey"
-    static let syncText = "settings.syncText"
-    static let syncImages = "settings.syncImages"
-    static let syncFiles = "settings.syncFiles"
-    static let startAtLogin = "settings.startAtLogin"
-    static let showInMenuBar = "settings.showInMenuBar"
-    static let crossingEdge = "settings.crossingEdge"
-    static let machineName = "settings.machineName"
-    static let machineID = "settings.machineID"
-    static let hideDockIcon = "settings.hideDockIcon"
-    static let autoConnect = "settings.autoConnect"
-    static let sameSubnetOnly = "settings.sameSubnetOnly"
-    static let validateRemoteIP = "settings.validateRemoteIP"
-    static let blockScreenSaver = "settings.blockScreenSaver"
-    static let machineMatrixString = "settings.machineMatrixString"
-    static let matrixOneRow = "settings.matrixOneRow"
-    static let matrixCircle = "settings.matrixCircle"
-    static let moveMouseRelatively = "settings.moveMouseRelatively"
-    static let blockMouseAtCorners = "settings.blockMouseAtCorners"
-    static let hideMouseAtScreenEdge = "settings.hideMouseAtScreenEdge"
-    static let disableEasyMouseInFullscreen = "settings.disableEasyMouseInFullscreen"
-    static let debugLogging = "settings.debugLogging"
-    static let checkForUpdates = "settings.checkForUpdates"
+enum PairingMode: String, Codable {
+    case host, join
 }
 
-// MARK: - Defaults
+struct TargetComputer: Equatable {
+    var address = ""
+    var securityKey = ""
 
-private enum SettingsDefault {
-    static let syncText = true
-    static let syncImages = true
-    static let syncFiles = true
-    static let startAtLogin = false
-    static let showInMenuBar = true
-    static let crossingEdge: CrossingEdge = .right
-
-    static var machineName: String {
-        let raw = Host.current().name ?? Host.current().localizedName ?? "Mac"
-        let trimmed = raw.hasSuffix(".local") ? String(raw.dropLast(6)) : raw
-        return trimmed.trimmingCharacters(in: .whitespaces)
+    var normalized: Self {
+        Self(
+            address: address.trimmingCharacters(in: .whitespacesAndNewlines),
+            securityKey: securityKey.filter { !$0.isWhitespace })
     }
-    static let hideDockIcon = true
-    static let autoConnect = false
-    static let sameSubnetOnly = false
-    static let validateRemoteIP = false
-    static let blockScreenSaver = true
-    static let machineMatrixString = ",,,"
-    static let matrixOneRow = true
-    static let matrixCircle = false
-    static let moveMouseRelatively = false
-    static let blockMouseAtCorners = false
-    static let hideMouseAtScreenEdge = true
-    static let disableEasyMouseInFullscreen = false
-    static let debugLogging = false
-    static let checkForUpdates = true
+
+    var problem: String? {
+        if address.isEmpty || securityKey.isEmpty {
+            return "Use the details shown in PowerToys on the other computer."
+        }
+        if address.contains(where: \.isWhitespace) { return "Enter one hostname or IP address." }
+        if !MWBCrypto.validKey(securityKey) { return "Enter the full security key (at least 16 characters)." }
+        return nil
+    }
 }
 
-// MARK: - Cached Settings (Hot-Path Optimized)
+struct Preferences: Codable, Equatable {
+    var name = String((ProcessInfo.processInfo.hostName.split(separator: ".").first ?? "Mac").prefix(32))
+    var id = MachineID.random().rawValue
+    var lastMode: PairingMode?
+    var targetAddress: String?
+    var hostLayout: Layout?
+    var targetLayout: Layout?
+    var clipboard = ClipboardPolicy()
+    var autoConnect = false
+    var startAtLogin = false
+    var showInMenuBar = true
+    var hideDockIcon = true
+    var checkForUpdates = true
+    var showStatus = false
+    var debugLogging = false
+    var sameSubnet = false
+    var reverseDNS = false
+    var mappings = ""
+    var relative = false
+    var blockCorners = false
+    var hideCursor = true
+    var drawCursor = false
+    var blockScreenSaver = true
+    var easyMouse = EasyMouse.enabled
+    var blockFullscreen = true
+    var fullscreenExceptions = ""
+    var shortcuts = Shortcuts()
 
-/// Thread-safe cached copies of settings accessed on hot paths (mouse events,
-/// crypto, network packet processing). Updated by `SettingsStore` on every
-/// didSet — readers use the cached value without touching UserDefaults.
-///
-/// Access via `CachedSettings.debugLogging`, etc. from any isolation context.
-enum CachedSettings {
-    nonisolated(unsafe) static var debugLogging = UserDefaults.standard.bool(forKey: "settings.debugLogging")
-    nonisolated(unsafe) static var moveMouseRelatively = UserDefaults.standard.bool(forKey: "settings.moveMouseRelatively")
-    nonisolated(unsafe) static var blockMouseAtCorners = UserDefaults.standard.bool(forKey: "settings.blockMouseAtCorners")
-    nonisolated(unsafe) static var hideMouseAtScreenEdge = UserDefaults.standard.bool(forKey: "settings.hideMouseAtScreenEdge")
+    var local: Machine { Machine(id: MachineID(rawValue: id), name: name) }
+
+    var layout: Layout {
+        get { (lastMode == .join ? targetLayout : hostLayout) ?? Layout([name]) }
+        set {
+            if lastMode == .join { targetLayout = newValue } else { hostLayout = newValue }
+        }
+    }
+
+    var network: NetworkPolicy {
+        NetworkPolicy(sameSubnet: sameSubnet, reverseDNS: reverseDNS, mappings: mappings)
+    }
 }
 
-// MARK: - SettingsStore
+struct Shortcuts: Codable, Equatable {
+    var functionKeys = true
+    var easy = "E"
+    var lock = "L"
+    var refresh = "R"
+    var all = "M"
+}
 
-/// Persistent settings for MWB Client, backed by UserDefaults.
-///
-/// Uses the Observation framework (`@Observable`) so SwiftUI views re-render
-/// when any setting changes. All keys are namespaced under `settings.` to
-/// avoid collisions with other UserDefaults entries.
-@MainActor
-@Observable
+@MainActor @Observable
 final class SettingsStore {
-
-    // MARK: - Connection Settings
-
-    /// IPv4 address of the Windows machine running Mouse Without Borders.
-    var windowsIP: String {
+    private static let key = "mwb.preferences.v1"
+    private let defaults: UserDefaults?
+    var options: Preferences {
         didSet {
-            let trimmed = windowsIP.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed != windowsIP { windowsIP = trimmed }
-            else { UserDefaults.standard.set(windowsIP, forKey: SettingsKey.windowsIP) }
+            defaults?.set(try? JSONEncoder().encode(options), forKey: Self.key)
+            onChange?(oldValue, options)
+        }
+    }
+    private(set) var hostKey: String
+    private(set) var storageWarning: String?
+    var target: TargetComputer
+    private var savedTarget: TargetComputer
+    @ObservationIgnored var onChange: ((Preferences, Preferences) -> Void)?
+
+    init(testing: Bool = false) {
+        let storage: UserDefaults? = testing ? nil : .standard
+        defaults = storage
+        let saved = storage?.data(forKey: Self.key)
+        let preferences = saved.flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
+        options = preferences
+        let address = preferences.targetAddress ?? ""
+        let remoteKey = testing || address.isEmpty ? "" : Keychain.read(.target(address)) ?? ""
+        let remote = TargetComputer(address: address, securityKey: remoteKey)
+        target = remote
+        savedTarget = remote
+        let existing = testing ? nil : Keychain.read(.host)
+        hostKey = existing ?? MWBCrypto.generateKey()
+        if !testing && existing == nil {
+            reportStorageResult(Keychain.add(hostKey, for: .host))
         }
     }
 
-    /// Shared secret used for AES-256-CBC encryption of the channel.
-    var securityKey: String {
-        didSet {
-            let trimmed = securityKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed != securityKey { securityKey = trimmed }
-            else { UserDefaults.standard.set(securityKey, forKey: SettingsKey.securityKey) }
+    func rename(_ name: String) {
+        var updated = options
+        updated.hostLayout?.rename(options.name, to: name)
+        updated.targetLayout?.rename(options.name, to: name)
+        updated.name = name
+        options = updated
+    }
+
+    func newHostKey() {
+        hostKey = MWBCrypto.generateKey()
+        if defaults != nil { reportStorageResult(Keychain.save(hostKey, for: .host)) }
+    }
+
+    func editTargetAddress(_ address: String) {
+        // A saved password belongs to its computer. A freshly typed key can be entered first.
+        let previous = target.normalized
+        target.address = address
+        if sameTarget(target.normalized) {
+            if target.securityKey.isEmpty { target.securityKey = savedTarget.securityKey }
+        } else if sameTarget(previous), previous.securityKey == savedTarget.securityKey {
+            target.securityKey = ""
         }
     }
 
-    // MARK: - Clipboard Settings
-
-    /// Whether to sync plain text clipboard content.
-    var syncText: Bool {
-        didSet { UserDefaults.standard.set(syncText, forKey: SettingsKey.syncText) }
+    func problem(for mode: PairingMode) -> String? {
+        guard Machine.validName(options.name) else {
+            return "Use 1–32 printable ASCII characters without spaces or commas for this Mac."
+        }
+        let layout: Layout?
+        switch mode {
+        case .host:
+            layout = options.hostLayout
+        case .join:
+            let remote = target.normalized
+            if let problem = remote.problem { return problem }
+            if remote.address.caseInsensitiveCompare(options.name) == .orderedSame {
+                return "Enter the name of another computer."
+            }
+            layout = sameTarget(remote) ? options.targetLayout : nil
+        }
+        let names = layout?.slots.filter { !$0.isEmpty }.map { $0.lowercased() } ?? []
+        return Set(names).count == names.count ? nil : "Each computer must have a different name."
     }
 
-    /// Whether to sync image clipboard content.
-    var syncImages: Bool {
-        didSet { UserDefaults.standard.set(syncImages, forKey: SettingsKey.syncImages) }
+    func prepare(_ mode: PairingMode) -> NodeConfiguration {
+        var updated = options
+        updated.lastMode = mode
+        let key: String
+        let address: String
+        switch mode {
+        case .host:
+            key = hostKey
+            address = ""
+        case .join:
+            target = target.normalized
+            key = target.securityKey
+            address = target.address
+            if !sameTarget(target) || key != savedTarget.securityKey { updated.targetLayout = nil }
+            updated.targetAddress = address
+            if savedTarget != target {
+                if defaults != nil { reportStorageResult(Keychain.save(key, for: .target(address))) }
+                savedTarget = target
+            }
+        }
+        options = updated
+        return NodeConfiguration(
+            local: options.local, key: key, generated: mode == .host,
+            seed: address, policy: options.network, clipboard: options.clipboard)
     }
 
-    /// Whether to sync file clipboard content.
-    var syncFiles: Bool {
-        didSet { UserDefaults.standard.set(syncFiles, forKey: SettingsKey.syncFiles) }
+    private func sameTarget(_ target: TargetComputer) -> Bool {
+        savedTarget.address.caseInsensitiveCompare(target.address) == .orderedSame
     }
 
-    // MARK: - General Settings
-
-    /// Whether to launch MWB Client automatically at login.
-    var startAtLogin: Bool {
-        didSet { UserDefaults.standard.set(startAtLogin, forKey: SettingsKey.startAtLogin) }
+    private func reportStorageResult(_ result: OSStatus) {
+        storageWarning =
+            result == errSecSuccess ? nil : "Keychain error (\(result)). Key available for this session only."
     }
+}
 
-    /// Whether to automatically connect when the app launches.
-    var autoConnect: Bool {
-        didSet { UserDefaults.standard.set(autoConnect, forKey: SettingsKey.autoConnect) }
-    }
+private enum Keychain {
+    enum Account {
+        case host
+        case target(String)
 
-    /// Whether to show the menu bar tray icon.
-    var showInMenuBar: Bool {
-        didSet { UserDefaults.standard.set(showInMenuBar, forKey: SettingsKey.showInMenuBar) }
-    }
-
-    /// The screen edge that triggers cursor crossing to the remote machine.
-    ///
-    /// Stored as a raw string in UserDefaults for compatibility with the
-    /// ``CrossingEdge`` enum.
-    var crossingEdge: CrossingEdge {
-        didSet { UserDefaults.standard.set(crossingEdge.rawValue, forKey: SettingsKey.crossingEdge) }
-    }
-
-    /// Human-readable name shown to the remote machine.
-    var machineName: String {
-        didSet { UserDefaults.standard.set(machineName, forKey: SettingsKey.machineName) }
-    }
-
-    /// Unique 32-bit ID for this machine.
-    var machineID: UInt32 {
-        didSet { UserDefaults.standard.set(Int(machineID), forKey: SettingsKey.machineID) }
-    }
-
-    /// Whether to hide the dock icon (runs as an accessory app).
-    var hideDockIcon: Bool {
-        didSet { UserDefaults.standard.set(hideDockIcon, forKey: SettingsKey.hideDockIcon) }
-    }
-
-    /// Whether to only allow connections from the same subnet.
-    var sameSubnetOnly: Bool {
-        didSet { UserDefaults.standard.set(sameSubnetOnly, forKey: SettingsKey.sameSubnetOnly) }
-    }
-
-    /// Whether to perform reverse DNS validation on the remote IP.
-    var validateRemoteIP: Bool {
-        didSet { UserDefaults.standard.set(validateRemoteIP, forKey: SettingsKey.validateRemoteIP) }
-    }
-
-    /// Whether to send Awake packets to prevent the remote screen from sleeping.
-    var blockScreenSaver: Bool {
-        didSet { UserDefaults.standard.set(blockScreenSaver, forKey: SettingsKey.blockScreenSaver) }
-    }
-
-    // MARK: - Machine Matrix Settings
-
-    /// Comma-separated list of machine names in the matrix (max 4).
-    var machineMatrixString: String {
-        didSet { UserDefaults.standard.set(machineMatrixString, forKey: SettingsKey.machineMatrixString) }
-    }
-
-    /// Whether the matrix is one row (1x4) instead of two rows (2x2).
-    var matrixOneRow: Bool {
-        didSet { UserDefaults.standard.set(matrixOneRow, forKey: SettingsKey.matrixOneRow) }
-    }
-
-    /// Whether the mouse wraps around the screen edges.
-    var matrixCircle: Bool {
-        didSet { UserDefaults.standard.set(matrixCircle, forKey: SettingsKey.matrixCircle) }
-    }
-
-    // MARK: - Advanced Mouse Settings
-
-    var moveMouseRelatively: Bool {
-        didSet {
-            UserDefaults.standard.set(moveMouseRelatively, forKey: SettingsKey.moveMouseRelatively)
-            CachedSettings.moveMouseRelatively = moveMouseRelatively
+        var name: String {
+            switch self {
+            case .host: "host-pairing-key"
+            case .target(let address): "target-\(address.lowercased())"
+            }
         }
     }
 
-    var blockMouseAtCorners: Bool {
-        didSet {
-            UserDefaults.standard.set(blockMouseAtCorners, forKey: SettingsKey.blockMouseAtCorners)
-            CachedSettings.blockMouseAtCorners = blockMouseAtCorners
-        }
+    private static func query(_ account: Account) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.mwb.client",
+            kSecAttrAccount as String: account.name,
+        ]
     }
 
-    var hideMouseAtScreenEdge: Bool {
-        didSet {
-            UserDefaults.standard.set(hideMouseAtScreenEdge, forKey: SettingsKey.hideMouseAtScreenEdge)
-            CachedSettings.hideMouseAtScreenEdge = hideMouseAtScreenEdge
-        }
+    static func read(_ account: Account) -> String? {
+        var request = query(account)
+        request[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &value) == errSecSuccess,
+            let data = value as? Data
+        else { return nil }
+        return String(decoding: data, as: UTF8.self)
     }
 
-    var disableEasyMouseInFullscreen: Bool {
-        didSet { UserDefaults.standard.set(disableEasyMouseInFullscreen, forKey: SettingsKey.disableEasyMouseInFullscreen) }
+    static func add(_ key: String, for account: Account) -> OSStatus {
+        var item = query(account)
+        item[kSecValueData as String] = Data(key.utf8)
+        return SecItemAdd(item as CFDictionary, nil)
     }
 
-    // MARK: - Developer Settings
-
-    /// When enabled, verbose debug messages are emitted via os_log for all subsystems.
-    /// Off by default; intended for diagnosing connection and protocol issues.
-    var debugLogging: Bool {
-        didSet {
-            UserDefaults.standard.set(debugLogging, forKey: SettingsKey.debugLogging)
-            CachedSettings.debugLogging = debugLogging
-        }
-    }
-
-    var checkForUpdates: Bool {
-        didSet { UserDefaults.standard.set(checkForUpdates, forKey: SettingsKey.checkForUpdates) }
-    }
-
-    // MARK: - Init
-
-    /// Creates a settings store, loading persisted values from UserDefaults
-    /// or falling back to defaults.
-    init() {
-        let defaults = UserDefaults.standard
-
-        self.windowsIP = defaults.string(forKey: SettingsKey.windowsIP) ?? ""
-        self.securityKey = defaults.string(forKey: SettingsKey.securityKey) ?? ""
-        self.syncText = defaults.object(forKey: SettingsKey.syncText) as? Bool ?? SettingsDefault.syncText
-        self.syncImages = defaults.object(forKey: SettingsKey.syncImages) as? Bool ?? SettingsDefault.syncImages
-        self.syncFiles = defaults.object(forKey: SettingsKey.syncFiles) as? Bool ?? SettingsDefault.syncFiles
-        self.startAtLogin = defaults.object(forKey: SettingsKey.startAtLogin) as? Bool ?? SettingsDefault.startAtLogin
-        self.autoConnect = defaults.object(forKey: SettingsKey.autoConnect) as? Bool ?? SettingsDefault.autoConnect
-        self.showInMenuBar = defaults.object(forKey: SettingsKey.showInMenuBar) as? Bool ?? SettingsDefault.showInMenuBar
-
-        if let raw = defaults.string(forKey: SettingsKey.crossingEdge),
-           let edge = CrossingEdge(rawValue: raw) {
-            self.crossingEdge = edge
-        } else {
-            self.crossingEdge = SettingsDefault.crossingEdge
-        }
-
-        self.machineName = defaults.string(forKey: SettingsKey.machineName) ?? SettingsDefault.machineName
-        
-        self.hideDockIcon = defaults.object(forKey: SettingsKey.hideDockIcon) as? Bool ?? SettingsDefault.hideDockIcon
-        self.sameSubnetOnly = defaults.object(forKey: SettingsKey.sameSubnetOnly) as? Bool ?? SettingsDefault.sameSubnetOnly
-        self.validateRemoteIP = defaults.object(forKey: SettingsKey.validateRemoteIP) as? Bool ?? SettingsDefault.validateRemoteIP
-        self.blockScreenSaver = defaults.object(forKey: SettingsKey.blockScreenSaver) as? Bool ?? SettingsDefault.blockScreenSaver
-        
-        self.machineMatrixString = defaults.string(forKey: SettingsKey.machineMatrixString) ?? SettingsDefault.machineMatrixString
-        self.matrixOneRow = defaults.object(forKey: SettingsKey.matrixOneRow) as? Bool ?? SettingsDefault.matrixOneRow
-        self.matrixCircle = defaults.object(forKey: SettingsKey.matrixCircle) as? Bool ?? SettingsDefault.matrixCircle
-
-        self.moveMouseRelatively = defaults.object(forKey: SettingsKey.moveMouseRelatively) as? Bool ?? SettingsDefault.moveMouseRelatively
-        self.blockMouseAtCorners = defaults.object(forKey: SettingsKey.blockMouseAtCorners) as? Bool ?? SettingsDefault.blockMouseAtCorners
-        self.hideMouseAtScreenEdge = defaults.object(forKey: SettingsKey.hideMouseAtScreenEdge) as? Bool ?? SettingsDefault.hideMouseAtScreenEdge
-        self.disableEasyMouseInFullscreen = defaults.object(forKey: SettingsKey.disableEasyMouseInFullscreen) as? Bool ?? SettingsDefault.disableEasyMouseInFullscreen
-        self.debugLogging = defaults.object(forKey: SettingsKey.debugLogging) as? Bool ?? SettingsDefault.debugLogging
-        self.checkForUpdates = defaults.object(forKey: SettingsKey.checkForUpdates) as? Bool ?? SettingsDefault.checkForUpdates
-
-        if let storedID = defaults.object(forKey: SettingsKey.machineID) as? Int {
-            self.machineID = UInt32(truncatingIfNeeded: storedID)
-        } else {
-            let newID = UInt32.random(in: 1..<UInt32.max)
-            self.machineID = newID
-            defaults.set(Int(newID), forKey: SettingsKey.machineID)
-        }
-    }
-
-    // MARK: - Helpers
-
-    /// Resets all settings to their default values.
-    func resetToDefaults() {
-        windowsIP = ""
-        securityKey = ""
-        syncText = SettingsDefault.syncText
-        syncImages = SettingsDefault.syncImages
-        syncFiles = SettingsDefault.syncFiles
-        startAtLogin = SettingsDefault.startAtLogin
-        autoConnect = SettingsDefault.autoConnect
-        showInMenuBar = SettingsDefault.showInMenuBar
-        crossingEdge = SettingsDefault.crossingEdge
-        machineName = SettingsDefault.machineName
-        hideDockIcon = SettingsDefault.hideDockIcon
-        sameSubnetOnly = SettingsDefault.sameSubnetOnly
-        validateRemoteIP = SettingsDefault.validateRemoteIP
-        blockScreenSaver = SettingsDefault.blockScreenSaver
-        machineMatrixString = SettingsDefault.machineMatrixString
-        matrixOneRow = SettingsDefault.matrixOneRow
-        matrixCircle = SettingsDefault.matrixCircle
-        moveMouseRelatively = SettingsDefault.moveMouseRelatively
-        blockMouseAtCorners = SettingsDefault.blockMouseAtCorners
-        hideMouseAtScreenEdge = SettingsDefault.hideMouseAtScreenEdge
-        disableEasyMouseInFullscreen = SettingsDefault.disableEasyMouseInFullscreen
-        debugLogging = SettingsDefault.debugLogging
-        checkForUpdates = SettingsDefault.checkForUpdates
+    static func save(_ key: String, for account: Account) -> OSStatus {
+        let values = [kSecValueData as String: Data(key.utf8)]
+        let result = SecItemUpdate(query(account) as CFDictionary, values as CFDictionary)
+        return result == errSecItemNotFound ? add(key, for: account) : result
     }
 }

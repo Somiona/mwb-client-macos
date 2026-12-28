@@ -38,3 +38,14 @@ struct KeyboardData {
         packet.setDataUInt32(flags, at: 12)
     }
 }
+
+extension KeyboardData {
+    func packet(to destination: MachineID) -> MWBPacket {
+        var packet = MWBPacket(.keyboard, to: destination)
+        let timestamp = UInt64(Date().timeIntervalSince1970 * 1000) + 62_135_596_800_000
+        packet.setDataUInt32(UInt32(truncatingIfNeeded: timestamp), at: 0)
+        packet.setDataUInt32(UInt32(timestamp >> 32), at: 4)
+        write(to: &packet)
+        return packet
+    }
+}

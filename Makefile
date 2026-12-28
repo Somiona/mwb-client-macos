@@ -27,3 +27,10 @@ run: build
 
 open:
 	open $(BUILD_DIR)/Products/$(CONFIG)/MWBClient.app
+
+.PHONY: test interop
+test:
+	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination 'platform=macOS' test
+
+interop:
+	POWERTOYS_ROOT="$(abspath $(or $(POWERTOYS_ROOT),reference/PowerToys))" bash Interop/run.sh

@@ -1,27 +1,27 @@
 import Foundation
 
 enum PackageType: UInt8 {
-    case hi = 2              // #future: session greeting
+    case hi = 2
     case hello = 3
-    case byeBye = 4          // #future: session disconnect
+    case byeBye = 4
     case heartbeat = 20
     case awake = 21
-    case hideMouse = 50      // #future: cursor visibility control
+    case hideMouse = 50
     case heartbeatEx = 51
     case heartbeatExL2 = 52
     case heartbeatExL3 = 53
     case clipboard = 69
-    case clipboardDragDrop = 70          // #future: drag-drop clipboard
-    case clipboardDragDropEnd = 71       // #future
-    case explorerDragDrop = 72           // #future
-    case clipboardCapture = 73           // #future
-    case captureScreenCommand = 74       // #future
-    case clipboardDragDropOperation = 75 // #future
+    case clipboardDragDrop = 70
+    case clipboardDragDropEnd = 71
+    case explorerDragDrop = 72
+    case clipboardCapture = 73
+    case captureScreenCommand = 74
+    case clipboardDragDropOperation = 75
     case clipboardDataEnd = 76
-    case machineSwitched = 77            // #future: multi-machine switching
+    case machineSwitched = 77
     case clipboardAsk = 78
     case clipboardPush = 79
-    case nextMachine = 121               // #future: multi-machine switching
+    case nextMachine = 121
     case keyboard = 122
     case mouse = 123
     case clipboardText = 124
@@ -33,9 +33,9 @@ enum PackageType: UInt8 {
     var isBig: Bool {
         switch self {
         case .hello, .awake, .heartbeat, .heartbeatEx,
-             .handshake, .handshakeAck,
-             .clipboardPush, .clipboard, .clipboardAsk,
-             .clipboardImage, .clipboardText, .clipboardDataEnd:
+            .handshake, .handshakeAck,
+            .clipboardPush, .clipboard, .clipboardAsk,
+            .clipboardImage, .clipboardText, .clipboardDataEnd:
             return true
         default:
             return (rawValue & 0x80) != 0
@@ -46,14 +46,16 @@ enum PackageType: UInt8 {
 struct MWBPacket {
     private var bytes: Data
 
-    init() {
+    init(_ kind: PackageType, from sender: MachineID = .none, to destination: MachineID = .all) {
         bytes = Data(count: MWBConstants.bigPacketSize)
+        type = kind.rawValue
+        src = sender
+        des = destination
     }
 
     init(rawData: Data) {
         bytes = Data(count: MWBConstants.bigPacketSize)
-        let copyCount = min(rawData.count, MWBConstants.bigPacketSize)
-        bytes.replaceSubrange(0..<copyCount, with: rawData.prefix(copyCount))
+        bytes.replaceSubrange(0..<rawData.count, with: rawData)
     }
 
     // MARK: - Header fields
@@ -64,44 +66,61 @@ struct MWBPacket {
     }
 
     var packageType: PackageType? {
-        get { 
-            // Matrix packets use bitwise flags (Swap=2, TwoRow=4), so type can be 128, 130, 132, 134
-            if type >= 128 && type <= 134 && (type & ~UInt8(6)) == 128 {
-                return .matrix
-            }
-            return PackageType(rawValue: type) 
+        // Matrix packets use bitwise flags (Swap=2, TwoRow=4), so type can be 128, 130, 132, 134
+        if type >= 128 && type <= 134 && (type & ~UInt8(6)) == 128 {
+            return .matrix
         }
-        set { type = newValue?.rawValue ?? 0 }
+        return PackageType(rawValue: type)
     }
 
-    var checksum: UInt8 {
+    private var checksum: UInt8 {
         get { bytes[1] }
         set { bytes[1] = newValue }
     }
 
-    var magic0: UInt8 {
+    private var magic0: UInt8 {
         get { bytes[2] }
         set { bytes[2] = newValue }
     }
 
-    var magic1: UInt8 {
+    private var magic1: UInt8 {
         get { bytes[3] }
         set { bytes[3] = newValue }
     }
 
     var id: UInt32 {
         get { bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian } }
-        set { withUnsafeMutableBytes { $0.storeBytes(of: newValue.littleEndian, toByteOffset: 4, as: UInt32.self) } }
+        set {
+            withUnsafeMutableBytes { $0.storeBytes(of: newValue.littleEndian, toByteOffset: 4, as: UInt32.self) }
+        }
     }
 
     var src: MachineID {
-        get { MachineID(rawValue: bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian }) }
-        set { withUnsafeMutableBytes { $0.storeBytes(of: newValue.rawValue.littleEndian, toByteOffset: 8, as: UInt32.self) } }
+        get {
+            MachineID(
+                rawValue: bytes.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian
+                })
+        }
+        set {
+            withUnsafeMutableBytes {
+                $0.storeBytes(of: newValue.rawValue.littleEndian, toByteOffset: 8, as: UInt32.self)
+            }
+        }
     }
 
     var des: MachineID {
-        get { MachineID(rawValue: bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian }) }
-        set { withUnsafeMutableBytes { $0.storeBytes(of: newValue.rawValue.littleEndian, toByteOffset: 12, as: UInt32.self) } }
+        get {
+            MachineID(
+                rawValue: bytes.withUnsafeBytes {
+                    $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian
+                })
+        }
+        set {
+            withUnsafeMutableBytes {
+                $0.storeBytes(of: newValue.rawValue.littleEndian, toByteOffset: 12, as: UInt32.self)
+            }
+        }
     }
 
     // MARK: - Data field (offset 16, 48 bytes)
@@ -109,8 +128,7 @@ struct MWBPacket {
     var data: Data {
         get { Data(bytes[16..<(16 + MWBConstants.dataFieldSize)]) }
         set {
-            let clamped = newValue.prefix(MWBConstants.dataFieldSize)
-            bytes.replaceSubrange(16..<(16 + clamped.count), with: clamped)
+            bytes.replaceSubrange(16..<(16 + newValue.count), with: newValue)
         }
     }
 
@@ -121,41 +139,20 @@ struct MWBPacket {
                 .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\0"))) ?? ""
         }
         set {
-            let nameData = HandshakeHandler.encodeMachineName(newValue)
-            withUnsafeMutableBytes { ptr in
-                let dest = ptr.baseAddress!.advanced(by: 32)
-                nameData.withUnsafeBytes { src in
-                    dest.copyMemory(from: src.baseAddress!, byteCount: 32)
-                }
-            }
+            let name = newValue.utf16.prefix(32).map { $0 < 128 ? UInt8($0) : 0x3F }
+            bytes.replaceSubrange(32..<64, with: name + Array(repeating: 32, count: 32 - name.count))
         }
     }
 
     func dataUInt32(at offset: Int) -> UInt32 {
-        precondition(offset >= 0 && offset + 4 <= MWBConstants.dataFieldSize)
         return bytes.withUnsafeBytes {
             $0.loadUnaligned(fromByteOffset: 16 + offset, as: UInt32.self).littleEndian
         }
     }
 
     mutating func setDataUInt32(_ value: UInt32, at offset: Int) {
-        precondition(offset >= 0 && offset + 4 <= MWBConstants.dataFieldSize)
         withUnsafeMutableBytes {
             $0.storeBytes(of: value.littleEndian, toByteOffset: 16 + offset, as: UInt32.self)
-        }
-    }
-
-    func dataUInt16(at offset: Int) -> UInt16 {
-        precondition(offset >= 0 && offset + 2 <= MWBConstants.dataFieldSize)
-        return bytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 16 + offset, as: UInt16.self).littleEndian
-        }
-    }
-
-    mutating func setDataUInt16(_ value: UInt16, at offset: Int) {
-        precondition(offset >= 0 && offset + 2 <= MWBConstants.dataFieldSize)
-        withUnsafeMutableBytes {
-            $0.storeBytes(of: value.littleEndian, toByteOffset: 16 + offset, as: UInt16.self)
         }
     }
 
@@ -174,42 +171,24 @@ struct MWBPacket {
         bytes.prefix(transmittedSize)
     }
 
-    var rawBytes: Data {
-        bytes
+    func framed(magic: UInt32) -> Data {
+        var frame = self
+        frame.magic0 = UInt8(truncatingIfNeeded: magic >> 16)
+        frame.magic1 = UInt8(truncatingIfNeeded: magic >> 24)
+        frame.checksum = frame.headerSum
+        return frame.transmittedData
     }
 
-    // MARK: - Checksum
+    private var headerSum: UInt8 { bytes[2..<32].reduce(0, &+) }
 
-    mutating func computeChecksum() -> UInt8 {
-        // PowerToys always checksums bytes 2-31, regardless of big/small packet
-        var sum: UInt8 = 0
-        for i in 2..<MWBConstants.smallPacketSize {
-            sum &+= bytes[i]
-        }
-        checksum = sum
-        return sum
+    func validHeader(magic: UInt32) -> Bool {
+        checksum == headerSum && magic0 == UInt8(truncatingIfNeeded: magic >> 16)
+            && magic1 == UInt8(truncatingIfNeeded: magic >> 24)
     }
 
-    func validateChecksum() -> Bool {
-        var sum: UInt8 = 0
-        for i in 2..<MWBConstants.smallPacketSize {
-            sum &+= bytes[i]
-        }
-        return sum == checksum
-    }
-
-    // MARK: - Magic
-
-    mutating func setMagic(_ hash24: UInt32) {
-        magic0 = UInt8((hash24 >> 16) & 0xFF)
-        magic1 = UInt8((hash24 >> 24) & 0xFF)
-    }
-
-    func validateMagic(_ hash24: UInt32) -> Bool {
-        return magic0 == UInt8((hash24 >> 16) & 0xFF) && magic1 == UInt8((hash24 >> 24) & 0xFF)
-    }
-
-    private mutating func withUnsafeMutableBytes<R>(_ body: (UnsafeMutableRawBufferPointer) throws -> R) rethrows -> R {
+    private mutating func withUnsafeMutableBytes<R>(_ body: (UnsafeMutableRawBufferPointer) throws -> R) rethrows
+        -> R
+    {
         try bytes.withUnsafeMutableBytes(body)
     }
 }

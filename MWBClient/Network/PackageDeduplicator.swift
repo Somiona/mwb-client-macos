@@ -25,10 +25,4 @@ struct PackageDeduplicator {
         seenSet.insert(id)
         return false
     }
-
-    mutating func reset() {
-        seenIDs.removeAll()
-        seenSet.removeAll()
-        index = 0
-    }
 }

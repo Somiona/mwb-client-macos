@@ -1,0 +1,376 @@
+import Foundation
+import XCTest
+
+@testable import MWBClient
+
+// Tests use real listeners, paired machines and public session events. No system input or general pasteboard.
+final class SharingTests: XCTestCase {
+    @MainActor
+    func testSwitchingBetweenJoiningAndHostingKeepsTheTwoKeysIndependent() async throws {
+        let mac = SettingsStore(testing: true)
+        mac.rename("Mac")
+        let localKey = mac.hostKey
+        let windowsKey = MWBCrypto.generateKey()
+        mac.options.mappings = "OFFICE 127.0.0.1"
+        mac.editTargetAddress(" OFFICE ")
+        mac.target.securityKey = windowsKey
+
+        func share(_ mode: PairingMode, with peerKey: String, expectedLayout: Layout? = nil) async throws {
+            let port = UInt16.random(in: 30000...47000)
+            var config = mac.prepare(mode)
+            config.loopbackOnly = true
+            config.port = port
+            config.remotePort = port + 2
+            let node = NetworkManager(config, layout: mac.options.layout)
+            let other = NodeConfiguration(
+                local: Machine(id: .random(), name: "OFFICE"), key: peerKey,
+                seed: mode == .host ? "127.0.0.1" : "",
+                port: port + 2, remotePort: port, loopbackOnly: true)
+            let pc = NetworkManager(other, layout: Layout(["OFFICE"]))
+            addTeardownBlock {
+                await node.stop()
+                await pc.stop()
+            }
+            let (listener, initiator) = mode == .host ? (node, pc) : (pc, node)
+            try await listener.start()
+            try await listener.waitForListener()
+            try await initiator.start()
+            try await node.waitForPeers(1)
+            try await pc.waitForPeers(1, layout: expectedLayout)
+            node.submit(.send(KeyboardData(vkCode: 0x41).packet(to: other.local.id)))
+            let input = try await pc.input(.keyboard)
+            XCTAssertEqual(KeyboardData(from: input).vkCode, 0x41)
+            await initiator.stop()
+            await listener.stop()
+        }
+
+        try await share(.join, with: windowsKey)
+        mac.editTargetAddress("127.0.0.1")
+        try await share(.host, with: localKey)
+        let coordinator = AppCoordinator(settings: mac)
+        coordinator.changeLayout(Layout(["Studio", "", "Mac", "Lab"], oneRow: false, wrap: true))
+        mac.newHostKey()
+        mac.editTargetAddress("office")
+        try await share(.join, with: windowsKey)
+        try await share(
+            .host, with: mac.hostKey,
+            expectedLayout: Layout(["Studio", "OFFICE", "Mac", "Lab"], oneRow: false, wrap: true))
+        mac.editTargetAddress("127.0.0.1")
+        mac.target.securityKey = windowsKey
+        try await share(.join, with: windowsKey)
+    }
+
+    func testBothPeersCanControlEachOtherAndAdoptTheHostsLayout() async throws {
+        try await withPair { host, guest in
+            let layout = Layout(["Guest", "", "Host", ""], oneRow: false, wrap: true)
+            guest.submit(.layout(layout))
+            let learned = try await host.next { event -> Layout? in
+                if case .peers(_, let received) = event, received == layout { return received }
+                return nil
+            }
+            XCTAssertEqual(learned, layout)
+
+            host.submit(.send(KeyboardData(vkCode: 0x41).packet(to: guestID)))
+            let key = try await guest.input(.keyboard)
+            XCTAssertEqual(KeyboardData(from: key).vkCode, 0x41)
+            guest.submit(.send(MouseData(x: 42000, y: 100, dwFlags: 0x200).packet(to: hostID)))
+            let mouse = try await host.input(.mouse)
+            XCTAssertEqual(MouseData(from: mouse).location, CGPoint(x: 42000, y: 100))
+        }
+    }
+
+    func testInlineTextAndBitmapFollowEachOtherWithoutMixing() async throws {
+        try await withPair { host, guest in
+            let original = ClipboardText(
+                plain: String(repeating: "你好🌏", count: 25000), rtf: "{\\rtf1 Hello}", html: "<p>一</p>")
+            host.submit(.clipboard(.share(.text(try original.encoded()))))
+            let image = Data((0..<10007).map { UInt8(truncatingIfNeeded: $0) })
+            host.submit(.clipboard(.share(.image(image))))
+            let first = try await guest.clipboard(.paste)
+            let second = try await guest.clipboard(.paste)
+            guard case .text(let bytes) = first, case .image(let png) = second else {
+                return XCTFail("Wrong clipboard types")
+            }
+            XCTAssertEqual(try ClipboardText(compressed: bytes), original)
+            XCTAssertEqual(png.prefix(image.count), image)
+        }
+    }
+
+    func testLargeImageOverClipboardSocket() async throws {
+        try await withPair { host, guest in
+            let bytes = Data(repeating: 0x5a, count: 1024 * 1024 + 1)
+            host.submit(.clipboard(.share(.image(bytes))))
+            host.submit(.clipboard(.switched(guestID)))
+            guard case .image(let received) = try await guest.clipboard(.paste) else {
+                return XCTFail("Expected image")
+            }
+            XCTAssertEqual(received, bytes)
+        }
+    }
+
+    func testSingleFileCopyInBothDirectionsAndEmptyFileDrop() async throws {
+        try await withPair { host, guest in
+            for (sender, receiver, target) in [(host, guest, guestID), (guest, host, hostID)] {
+                let source = folder.appendingPathComponent("image 文档.txt")
+                let bytes = Data(repeating: 83, count: 65539)
+                try bytes.write(to: source)
+                sender.submit(.clipboard(.share(.file(source))))
+                sender.submit(.clipboard(.switched(target)))
+                guard case .file(let file) = try await receiver.clipboard(.paste) else {
+                    return XCTFail("Expected a file URL")
+                }
+                XCTAssertEqual(file.lastPathComponent, source.lastPathComponent)
+                XCTAssertEqual(try Data(contentsOf: file), bytes)
+                XCTAssertFalse(file.path.hasPrefix(desktop.path))
+            }
+
+            let empty = folder.appendingPathComponent("empty.txt")
+            try Data().write(to: empty)
+            host.submit(.clipboard(.drag(empty, guestID)))
+            _ = try await guest.input(.clipboardDragDropOperation)
+            guest.submit(.clipboard(.drop(hostID)))
+            guard case .file(let drop) = try await guest.clipboard(.desktop) else {
+                return XCTFail("Expected a drop")
+            }
+            XCTAssertEqual(
+                drop.standardizedFileURL, desktop.appendingPathComponent("empty.txt").standardizedFileURL)
+            XCTAssertEqual(try Data(contentsOf: drop).count, 0)
+        }
+    }
+
+    func testFileCopyAcceptsExactly100MiBAndRejectsLargerFiles() async throws {
+        try await withPair { host, guest in
+            let file = folder.appendingPathComponent("limit.bin")
+            let limit: UInt64 = 100 * 1024 * 1024
+            try Data().write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: limit + 1)
+            host.submit(.clipboard(.share(.file(file))))
+            _ = try await host.next { event in
+                if case .clipboardFailure = event { return true }
+                return nil
+            }
+            try handle.truncate(atOffset: limit - 1)
+            try handle.seek(toOffset: limit - 1)
+            try handle.write(contentsOf: Data([42]))
+            try handle.close()
+
+            host.submit(.clipboard(.share(.file(file))))
+            host.submit(.clipboard(.switched(guestID)))
+            guard case .file(let copy) = try await guest.clipboard(.paste) else {
+                return XCTFail("Missing 100 MiB copy")
+            }
+            let received = try FileHandle(forReadingFrom: copy)
+            XCTAssertEqual(try received.seekToEnd(), limit)
+            try received.seek(toOffset: limit - 1)
+            XCTAssertEqual(try received.readToEnd(), Data([42]))
+            try received.close()
+        }
+    }
+
+    func testRemoteScreenshotRespectsOptInAndDoesNotRequireFileSharing() async throws {
+        try await withPair { host, guest in
+            guest.submit(.clipboard(.policy(ClipboardPolicy(files: false))))
+            host.submit(.clipboard(.capture(Data("private".utf8), guestID)))
+            host.submit(.send(KeyboardData(vkCode: 0x41).packet(to: guestID)))
+            _ = try await guest.input(.keyboard)
+            host.submit(.clipboard(.policy(ClipboardPolicy(files: false, screenshots: true))))
+            let image = Data("shared".utf8)
+            host.submit(.clipboard(.capture(image, guestID)))
+            guard case .image(let received) = try await guest.clipboard(.capture) else {
+                return XCTFail("A screenshot must arrive as an image")
+            }
+            XCTAssertEqual(received, image)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: desktop.path))
+        }
+    }
+
+    func testDisablingSharingStopsNewCopiesAndDoesNotReplayThem() async throws {
+        try await withPair { host, guest in
+            host.submit(.clipboard(.policy(ClipboardPolicy(enabled: false))))
+            host.submit(.clipboard(.share(.text(try ClipboardText(plain: "private").encoded()))))
+            host.submit(.clipboard(.policy(ClipboardPolicy())))
+            host.submit(.clipboard(.share(.text(try ClipboardText(plain: "public").encoded()))))
+            guard case .text(let bytes) = try await guest.clipboard(.paste) else {
+                return XCTFail("Expected text")
+            }
+            XCTAssertEqual(try ClipboardText(compressed: bytes).plain, "public")
+        }
+    }
+
+    func testRefreshRestoresControlWithoutRestartingTheHost() async throws {
+        try await withPair { host, guest in
+            guest.submit(.refresh)
+            try await host.waitForPeers(0)
+            try await host.waitForPeers(1)
+            try await guest.waitForPeers(1)
+            guest.submit(.send(KeyboardData(vkCode: 0x42).packet(to: hostID)))
+            let key = try await host.input(.keyboard)
+            XCTAssertEqual(KeyboardData(from: key).vkCode, 0x42)
+        }
+    }
+
+    func testWrongKeyNeverBecomesAConnectedMachine() async throws {
+        let (host, guest) = nodes(guestKey: "Wrong-key-123456")
+        try await host.start()
+        try await host.waitForListener()
+        try await guest.start()
+        let accepted = try await guest.next { event -> Bool? in
+            switch event {
+            case .peers: true
+            case .status(_, let status) where status != "Connecting": false
+            default: nil
+            }
+        }
+        await guest.stop()
+        await host.stop()
+        XCTAssertFalse(accepted)
+    }
+
+    func testSingleTargetThenAllFourMachines() async throws {
+        let port = UInt16.random(in: 30000...47000)
+        let key = MWBCrypto.generateKey()
+        let machines = ["Mac", "Office", "Study", "Laptop"].map { Machine(id: .random(), name: $0) }
+        let nodes = machines.enumerated().map { index, machine in
+            let config = NodeConfiguration(
+                local: machine, key: key, seed: index == 0 ? "" : "127.0.0.1",
+                port: port + UInt16(index * 2), remotePort: port, loopbackOnly: true)
+            return NetworkManager(config, layout: Layout([machine.name]))
+        }
+        addTeardownBlock { for node in nodes { await node.stop() } }
+        let host = nodes[0]
+        try await host.start()
+        try await host.waitForListener()
+        for i in 1...3 {
+            try await nodes[i].start()
+            try await host.waitForPeers(i)
+        }
+        host.submit(.send(KeyboardData(vkCode: 0x41).packet(to: machines[2].id)))
+        host.submit(.send(KeyboardData(vkCode: 0x42).packet(to: .all)))
+        for i in 1...3 {
+            if i == 2 {
+                let targeted = try await nodes[i].input(.keyboard)
+                XCTAssertEqual(KeyboardData(from: targeted).vkCode, 0x41)
+            }
+            let broadcast = try await nodes[i].input(.keyboard)
+            XCTAssertEqual(KeyboardData(from: broadcast).vkCode, 0x42)
+        }
+    }
+
+    func testCancelledDragAndARepeatDropDoNotReplaceExistingFiles() async throws {
+        try await withPair { host, guest in
+            let source = folder.appendingPathComponent("report.txt")
+            try Data("new".utf8).write(to: source)
+            host.submit(.clipboard(.drag(source, guestID)))
+            _ = try await guest.input(.clipboardDragDropOperation)
+            host.submit(.clipboard(.cancelDrag))
+            _ = try await guest.input(.clipboardDragDropEnd)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: desktop.path))
+
+            try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+            let original = desktop.appendingPathComponent("report.txt")
+            try Data("existing".utf8).write(to: original)
+            host.submit(.clipboard(.drag(source, guestID)))
+            _ = try await guest.input(.clipboardDragDropOperation)
+            guest.submit(.clipboard(.drop(hostID)))
+            guard case .file(let drop) = try await guest.clipboard(.desktop) else {
+                return XCTFail("Missing drop")
+            }
+            XCTAssertEqual(try Data(contentsOf: original), Data("existing".utf8))
+            XCTAssertEqual(try Data(contentsOf: drop), Data("new".utf8))
+        }
+    }
+
+    private let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var desktop: URL { folder.appendingPathComponent("Desktop") }
+    private let hostID = MachineID(rawValue: 30567)
+    private let guestID = MachineID(rawValue: 84401)
+
+    private func nodes(guestKey: String? = nil) -> (NetworkManager, NetworkManager) {
+        let base = UInt16.random(in: 30000...48000)
+        let key = MWBCrypto.generateKey()
+        func node(_ machine: Machine, host: Bool) -> NetworkManager {
+            let config = NodeConfiguration(
+                local: machine, key: host ? key : guestKey ?? key,
+                generated: host, seed: host ? "" : "127.0.0.1",
+                port: host ? base : base + 2, remotePort: host ? base + 2 : base,
+                loopbackOnly: true, desktop: desktop, staging: folder.appendingPathComponent("Paste"))
+            return NetworkManager(config, layout: Layout([machine.name]))
+        }
+        return (
+            node(Machine(id: hostID, name: "Host"), host: true),
+            node(Machine(id: guestID, name: "Guest"), host: false)
+        )
+    }
+
+    private func withPair(_ run: (NetworkManager, NetworkManager) async throws -> Void) async throws {
+        let (host, guest) = nodes()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { [folder] in
+            await guest.stop()
+            await host.stop()
+            try FileManager.default.removeItem(at: folder)
+        }
+        try await host.start()
+        try await host.waitForListener()
+        try await guest.start()
+        try await host.waitForPeers(1)
+        try await guest.waitForPeers(1)
+        try await run(host, guest)
+    }
+}
+
+private enum SessionFailure: Error {
+    case timeout, stopped
+    case failed(String)
+}
+
+extension NetworkManager {
+    fileprivate nonisolated func next<T: Sendable>(_ match: @escaping @Sendable (NodeEvent) -> T?) async throws
+        -> T
+    {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                for await event in self.events {
+                    if let value = match(event) { return value }
+                    if case .failure(let error) = event { throw SessionFailure.failed(error) }
+                    if case .clipboardFailure(let error) = event { throw SessionFailure.failed(error) }
+                }
+                throw SessionFailure.stopped
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(10))
+                throw SessionFailure.timeout
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
+    fileprivate nonisolated func waitForListener() async throws {
+        _ = try await next { event in
+            if case .listening = event { return true }
+            return nil
+        }
+    }
+    fileprivate nonisolated func waitForPeers(_ count: Int, layout expected: Layout? = nil) async throws {
+        _ = try await next { event -> Bool? in
+            guard case .peers(let machines, let layout) = event, machines.count == count,
+                expected == nil || expected == layout
+            else { return nil }
+            return true
+        }
+    }
+    fileprivate nonisolated func input(_ type: PackageType) async throws -> MWBPacket {
+        try await next { event in
+            if case .packet(_, let input) = event, input.packageType == type { return input }
+            return nil
+        }
+    }
+    fileprivate nonisolated func clipboard(_ action: ClipboardAction) async throws -> ClipboardContent {
+        try await next { event in
+            if case .clipboard(let data, let mode) = event, mode == action { return data }
+            return nil
+        }
+    }
+}

@@ -1,132 +1,66 @@
 # MWB Client for macOS
 
-A native macOS client that connects your Mac to a Windows machine running [Mouse Without Borders](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders) (part of Microsoft PowerToys). Share a single mouse and keyboard across both machines over your local network.
+Share a mouse, keyboard and clipboard with up to three other computers on your local network. This independent Swift app interoperates with [Mouse Without Borders in Microsoft PowerToys](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders). It is unaffiliated with Microsoft.
 
-> **Disclaimer:** This project is independent and is not affiliated with or endorsed by Microsoft. It interoperates with the PowerToys Mouse Without Borders protocol by studying the published open-source implementation at [microsoft/PowerToys](https://github.com/microsoft/PowerToys).
+The protocol target is [PowerToys v0.103.3551](https://github.com/microsoft/PowerToys/tree/v0.103.3551/src/modules/MouseWithoutBorders/App). Both connections use authenticated stream v1 with AES-256-GCM. If you used the old shared key field, enter the Windows security key once under **Connect to another computer**.
 
----
+## Pair computers
 
-## Status
+Give each computer a unique name of 1–32 printable ASCII characters without spaces or commas. Use a trusted network and allow local network access. Mouse Without Borders uses TCP 15101 for control messages and TCP 15100 for clipboard transfers.
 
-This project is in early development.  See [Known Issues](#known-issues) for current limitations.
+- **Start a group on this Mac.** In **Connection → Host on this Mac**, select **Start listening**. Use the eye button to reveal this Mac’s read-only **Pairing key**. On Windows, enable Mouse Without Borders and enter this Mac’s name and key. If you select **New key**, reconnect the other computers with it.
+- **Join an existing group.** In **Connection → Connect to another computer**, fill in **Hostname or IP** and **Security key** using the other computer’s details. Select **Connect**. A successfully identified computer appears automatically in **Screen Layout**.
+- **Switch groups.** Select **Disconnect**, then start listening or connect to another computer. Each session uses the active group’s key in both directions. The Mac keeps its host key and the target’s security key in separate Keychain entries. Auto-connect and wake resume the last selected mode.
+- **If a name does not resolve**, configure the name and IP mapping on the computer making the connection. On the Mac, disconnect and open **Advanced → Network**. Enter one pair per line, for example `OFFICE 192.168.1.10`. Check the per-computer status under **Connection**.
+- **Grant Accessibility** in macOS **System Settings → Privacy & Security** to share keyboard and mouse input. The app starts input sharing only after pairing with an online computer. Clipboard sharing can run independently.
 
-Contributions and bug reports are welcome. If you run into issues, please [open an issue](../../issues/new).
+## Use the group
 
----
+In **Screen Layout**, drag computers to swap slots, choose a single row or two rows and set whether the pointer wraps at the outer edge. Empty and offline slots are skipped. Control-click a tile to control that computer, request a screenshot or remove a peer. Use **Refresh** to reconnect the group.
 
-## Features
+| Default shortcut | Action |
+| --- | --- |
+| Control + Option + Escape | Return control to this Mac |
+| Control + Option + F1 through F4 | Switch by layout slot |
+| Command + Control + Option + E | Toggle Easy Mouse |
+| Command + Control + Option + R | Refresh connections |
+| Command + Control + Option + M | Toggle control of all computers |
+| Command + Control + Option + L twice within half a second | Lock the group |
 
-- **Encrypted communication** — AES-256-CBC encryption on all packets with PBKDF2 key derivation (50,000 iterations)
-- **Full MWB protocol handshake** — 10-round challenge/response with noise exchange and identity verification
-- **Bi-directional input sharing** — Share your mouse and keyboard in both directions between macOS and Windows
-- **Edge crossing** — Move your cursor off the edge of one screen and it appears on the other, with configurable screen position and debounce
-- **Clipboard synchronization** — Sync text and images across machines via a dedicated encrypted TCP channel
-- **Automatic reconnection** — Recovers from network interruptions with automatic reconnect
-- **Menu bar app** — Lives in your system tray with a minimal footprint; no dock icon clutter
-- **macOS native** — Built entirely in SwiftUI and Swift with strict concurrency, zero external dependencies
+**Advanced** also offers number keys 1–4 in place of F1–F4, custom shortcut letters, relative mouse motion, corner blocking, full-screen exceptions and an optional on-screen cursor.
 
----
+## Clipboard and files
 
-## Project Structure
+- Enable **Share clipboard** on both sides. New text, RTF, HTML and images can be shared. Small content travels on the message connection. For larger content and files, switch to the receiving computer within 30 seconds of copying.
+- **Copy and paste** one local file up to 100 MiB. After transfer, paste in Finder or Explorer. On macOS the received file is staged in temporary storage and the pasteboard holds its file URL.
+- **Drag** one local file across the screen boundary and release on the destination. Mac drops go to `~/Desktop/MouseWithoutBorders`. Allow Desktop folder access when prompted. A duplicate name keeps the existing file intact. Folders, network files and batches of files are unsupported.
+- **Screenshots** require explicit opt-in on the Mac being captured and Screen Recording permission. This Mac shares its main display. Incoming screenshots go to the clipboard.
 
-```
-MWBClient/
-├── App/                    # Entry point, AppDelegate, Info.plist
-├── Coordinator/            # Central orchestrator (AppCoordinator)
-├── Network/                # TCP client, server listener, heartbeat
-├── Input/                  # Event capture, injection, edge detection, key mapping
-├── Clipboard/              # Clipboard sync with compression
-├── Protocol/               # MWB packet format, constants, handshake
-├── Crypto/                 # AES-256-CBC encryption
-├── Persistence/            # UserDefaults-backed settings
-├── UI/                     # Tray menu and settings window (5 pages)
-├── Utils/                  # Logger, screen info, helpers
-└── Resources/              # Asset catalog
-MWBClientTests/             # Unit tests
-InputTestHarness/           # Standalone input debugging app
-```
+Windows services, UAC and login desktops are outside the macOS app's scope. The automated tests cover the network transfer. Physical input and Finder-to-Explorer drag gestures still need hands-on verification.
 
----
+## Build and test
 
-## Prerequisites
+Use Xcode 26 or later with Swift 6 and a current [XcodeGen](https://github.com/yonaskolb/XcodeGen). Select a full Xcode installation as your active developer directory. Xcode builds the Icon Composer asset for macOS 14 and later. The app has no third-party runtime dependencies.
 
-- **macOS 14.0** (Sonoma) or later
-- **Xcode 16.0** or later
-- **Swift 6.0**
-- **[XcodeGen](https://github.com/yonaskolb/XcodeGen)** — for generating the Xcode project from `project.yml`
-
-Install XcodeGen with Homebrew:
-
-```bash
+```sh
 brew install xcodegen
-```
-
----
-
-## Building
-
-```bash
-# Generate the Xcode project (run after cloning or when project.yml changes)
 make generate
-
-# Build
-make build
-
-# Build and launch
-make run
+make build CONFIG=Release
+make test
 ```
 
-Or open `MWBClient.xcodeproj` in Xcode directly and hit Cmd+R.
+The Release app is at `build/Products/Release/MWBClient.app`. Use `make run` for a local Debug build. Change targets and build settings in `project.yml` and regenerate the Xcode project after adding, renaming or removing files.
 
----
+The optional interoperability suite requires the .NET 11 SDK. It compiles Microsoft's stream and packet code into a loopback peer. If the local reference lacks the authenticated stream, the script fetches the tagged source into a temporary directory.
 
-## Usage
+```sh
+make interop
+# Or supply an existing PowerToys checkout
+make interop POWERTOYS_ROOT=/path/to/PowerToys
+```
 
-### First Launch
-
-Since MWBClient is not signed with an Apple Developer certificate, macOS will block it on first launch and prompt you to move it to the Trash. To bypass this:
-
-1. **Right-click** (or Control-click) the `MWBClient.app` and choose **Open**.
-2. A dialog will appear saying the app is from an unidentified developer — click **Open** again.
-3. macOS will remember your choice and launch normally from now on.
-
-> **Alternative:** Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the "MWBClient was blocked" message.
-
-After the app launches:
-
-1. Go to the **Connection** page and enter your Windows machine's IP address and the security key from PowerToys.
-2. Choose your screen position on the **Layout** page (this tells the app where your Windows machine sits relative to your Mac).
-3. Grant **Accessibility** permissions when prompted (required for input capture and injection). You can check the status on the **Permissions** settings page.
-
-### Connecting
-
-- Click the menu bar icon and select **Connect**, or enable **Auto-connect** in General settings to connect on launch.
-- Once connected, move your cursor to the configured screen edge to cross over to the Windows machine.
-- Move the cursor back to the Mac's screen edge to return.
-
-### Clipboard Sync
-
-Enable or disable text and image clipboard sync on the **Clipboard** settings page. Clipboard data is sent over its own encrypted TCP connection.
-
----
-
-## Setting Up PowerToys (Windows Side)
-
-1. Install [Microsoft PowerToys](https://github.com/microsoft/PowerToys) on your Windows machine.
-2. Open PowerToys Settings and enable **Mouse Without Borders**.
-3. On the **Mouse Without Borders** page, note the **Security Key** — you will need this on the Mac side.
-
----
-
-## Known Issues
-
-- **Drag & Drop** -- Experimental support for cross-border file dragging. This may not work flawlessly with all Windows configurations or high-integrity (Admin) applications.
-- **Cursor position on cross-back** -- When the cursor returns from a remote machine to the Mac, it may appear at the position where it originally left the Mac screen instead of the expected landing position based on the remote cursor's location. *(help wanted)*
-- **Layout changes during crossing** -- If the device arrangement is changed on Windows (e.g., reordering machines) while the cursor is actively controlling a remote machine from macOS, the warp-back may fail. Clicking "Refresh connection" in the Windows PowerToys Mouse Without Borders settings resolves this. *(help wanted)*
-- **Multi-machine setups** -- Setups with more than 2 machines (Mac + 2+ Windows) have not been tested. The protocol support is implemented but real-world verification is needed. *(help wanted)*
-
----
+The [protocol guide](docs/protocol/00.%20overview.md) links to the reference sources. Tests use disposable keys, temporary files and a private pasteboard. They do not require LAN credentials.
 
 ## License
 
-This project is provided as-is. See [LICENSE](LICENSE) for details.
+See [LICENSE](LICENSE). The macOS [app icon](MWBClient/Resources/MWBIcon.icon) is adapted from the [Windows application icon](https://github.com/microsoft/PowerToys/blob/v0.103.3551/src/modules/MouseWithoutBorders/App/Logo.ico). See [third-party notices](MWBClient/Resources/ThirdPartyNotices.txt).

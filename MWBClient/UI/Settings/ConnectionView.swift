@@ -2,212 +2,175 @@ import ServiceManagement
 import SwiftUI
 
 struct ConnectionView: View {
-  @Environment(AppCoordinator.self) private var coordinator
-  @Environment(SettingsStore.self) private var settings
+    @Environment(AppCoordinator.self) private var coordinator
+    @Environment(SettingsStore.self) private var settings
+    @State private var showHostKey = false
+    @State private var showTargetKey = false
+    @State private var loginError: String?
+    @State private var confirmNewKey = false
 
-  var body: some View {
-    @Bindable var settings = settings
-
-    Form {
-      Section("Connection") {
-        HStack {
-          TextField("IP Address", text: $settings.windowsIP, prompt: Text("192.168.1.100"))
-            .textFieldStyle(.roundedBorder)
-            .textContentType(.none)
-            .autocorrectionDisabled()
+    var body: some View {
+        Form {
+            hostSection
+            targetSection
+            connections
+            appBehavior
         }
+        .formStyle(.grouped)
+        .navigationTitle("Connection")
+        .onDisappear { hideKeys() }
+    }
 
-        SecureField("Security Key", text: $settings.securityKey, prompt: Text("Shared secret"))
-          .textFieldStyle(.roundedBorder)
-          .textContentType(.password)
-      }
-
-      Section {
-        HStack {
-          connectionStatusText
-
-          Spacer()
-
-          connectButton
-        }
-
-        if let error = coordinator.errorMessage {
-          HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-              .foregroundStyle(.yellow)
-            Text(error)
-              .foregroundStyle(.secondary)
-              .font(.caption)
-          }
-        }
-      }
-
-      Section("Machine Identity") {
-        HStack {
-          Text("Machine Name")
-          Spacer()
-          Text(settings.machineName)
-            .foregroundStyle(.secondary)
-            .textSelection(.enabled)
-        }
-        Text("This hostname is sent to the Windows machine and must be DNS-resolvable on your network. Copy it to configure the PowerToys machine matrix.")
-          .foregroundStyle(.secondary)
-          .font(.caption)
-      }
-
-      Section("App Behavior") {
-        Toggle("Auto-connect on launch", isOn: $settings.autoConnect)
-        Toggle("Start at login", isOn: $settings.startAtLogin)
-          .onChange(of: settings.startAtLogin) { _, newValue in
-            setLoginItemEnabled(newValue)
-          }
-        Toggle("Show in menu bar", isOn: $settings.showInMenuBar)
-        Toggle("Hide dock icon", isOn: $settings.hideDockIcon)
-        Toggle("Check for updates", isOn: $settings.checkForUpdates)
-      }
-
-      Section {
-        HStack(spacing: 0) {
-          Text("If you found a bug or have any suggestions, ")
-            .foregroundStyle(.secondary)
-          Button {
-            if let url = URL(string: "https://github.com/Somiona/mwb-client-macos/issues/new") {
-              NSWorkspace.shared.open(url)
+    private var hostSection: some View {
+        Section("Host on this Mac") {
+            TextField("This Mac", text: Binding(get: { settings.options.name }, set: settings.rename))
+                .disabled(coordinator.running)
+            LabeledContent("Pairing key") {
+                if showHostKey {
+                    Text(verbatim: settings.hostKey).monospaced().textSelection(.enabled)
+                } else {
+                    Text("••••••••••••••••").accessibilityLabel("Hidden")
+                }
+                revealButton($showHostKey, key: "pairing key")
+                Button("New key") { confirmNewKey = true }
+                    .disabled(coordinator.running)
+                    .confirmationDialog(
+                        "Replace this Mac’s pairing key?", isPresented: $confirmNewKey, titleVisibility: .visible
+                    ) {
+                        Button("Replace key", role: .destructive) {
+                            settings.newHostKey()
+                            showHostKey = true
+                        }
+                    } message: {
+                        Text("Reconnect other computers with the new key.")
+                    }
             }
-          } label: {
-            Text("Report an Issue")
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(.blue)
-          Text(" on GitHub.")
-            .foregroundStyle(.secondary)
-          Spacer()
-        }
-
-        if settings.checkForUpdates, VersionChecker.shared.isUpdateAvailable,
-          let version = VersionChecker.shared.latestVersion
-        {
-          HStack(spacing: 0) {
-            Image(systemName: "arrow.down.circle.fill")
-              .foregroundStyle(.green)
-            Text(" Update available: ")
-              .foregroundStyle(.secondary)
-            Button {
-              if let url = VersionChecker.shared.releaseURL {
-                NSWorkspace.shared.open(url)
-              }
-            } label: {
-              Text(version)
+            if !coordinator.running {
+                HStack {
+                    Text(
+                        settings.problem(for: .host)
+                            ?? "Use this Mac’s name and pairing key on the other computer."
+                    )
+                    .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Start listening") { start(.host) }
+                        .disabled(settings.problem(for: .host) != nil)
+                }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.blue)
-            Spacer()
-          }
         }
+    }
 
-        if settings.checkForUpdates, VersionChecker.shared.hasFailed {
-          HStack(spacing: 4) {
-            Image(systemName: "exclamationmark.circle.fill")
-              .foregroundStyle(.orange)
-            Text("Version check failed. ")
-              .foregroundStyle(.secondary)
-            Button {
-              VersionChecker.shared.checkIfNeeded()
-            } label: {
-              Text("Retry")
+    private var targetSection: some View {
+        @Bindable var settings = settings
+        return Section("Connect to another computer") {
+            TextField(
+                "Hostname or IP",
+                text: Binding(get: { settings.target.address }, set: settings.editTargetAddress),
+                prompt: Text("Computer name or IP address")
+            )
+            .disabled(coordinator.running)
+            HStack {
+                if showTargetKey {
+                    TextField(
+                        "Security key", text: $settings.target.securityKey,
+                        prompt: Text("Key from the other computer"))
+                } else {
+                    SecureField(
+                        "Security key", text: $settings.target.securityKey,
+                        prompt: Text("Key from the other computer"))
+                }
+                revealButton($showTargetKey, key: "security key")
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.blue)
-            Spacer()
-          }
+            .disabled(coordinator.running)
+            .onSubmit { start(.join) }
+            if !coordinator.running {
+                HStack {
+                    Text(settings.problem(for: .join) ?? "The security key is saved separately in Keychain.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Connect") { start(.join) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(settings.problem(for: .join) != nil)
+                }
+            }
         }
-      }
     }
-    .formStyle(.grouped)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .navigationTitle("Connection")
-  }
 
-  private func setLoginItemEnabled(_ enabled: Bool) {
-    do {
-      if enabled {
-        try SMAppService.mainApp.register()
-      } else {
-        try SMAppService.mainApp.unregister()
-      }
-    } catch {
-      settings.startAtLogin = !enabled
-    }
-  }
-
-  // MARK: - Subviews
-
-  private var statusIndicator: some View {
-    let isConnected = coordinator.connectionState == .connected
-    let isConnecting =
-      coordinator.connectionState == .connecting
-      || coordinator.connectionState == .handshaking
-      || coordinator.connectionState == .reconnecting
-
-    return HStack(spacing: 6) {
-      Circle()
-        .fill(isConnected ? .green : isConnecting ? .yellow : .red)
-        .frame(width: 10, height: 10)
-
-      Text(statusLabel)
-        .foregroundStyle(.secondary)
-        .font(.caption)
-    }
-  }
-
-  private var statusLabel: String {
-    switch coordinator.connectionState {
-    case .disconnected: return "Disconnected"
-    case .connecting: return "Connecting"
-    case .handshaking: return "Handshaking"
-    case .connected:
-      return coordinator.windowsMachineName.isEmpty
-        ? "Connected"
-        : "Connected to \(coordinator.windowsMachineName)"
-    case .reconnecting: return "Reconnecting"
-    }
-  }
-
-  private var connectionStatusText: some View {
-    VStack(alignment: .leading, spacing: 2) {
-      Text("Status")
-        .font(.headline)
-      statusIndicator
-        .foregroundStyle(.secondary)
-        .font(.subheadline)
-    }
-  }
-
-  private var connectButton: some View {
-    let isConnected = coordinator.connectionState == .connected
-    let isConnecting =
-      coordinator.connectionState == .connecting
-      || coordinator.connectionState == .handshaking
-      || coordinator.connectionState == .reconnecting
-
-    return Button(isConnected || isConnecting ? "Disconnect" : "Connect") {
-      if isConnected || isConnecting {
-        Task {
-          await coordinator.disconnect()
+    private func revealButton(_ visible: Binding<Bool>, key: String) -> some View {
+        let label = visible.wrappedValue ? "Hide " + key : "Show " + key
+        return Button {
+            visible.wrappedValue.toggle()
+        } label: {
+            Image(systemName: visible.wrappedValue ? "eye.slash" : "eye")
         }
-      } else {
-        if !coordinator.accessibilityGranted {
-          InputCapture.showPermissionAlert()
-        } else {
-          coordinator.connect()
-        }
-      }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(label)
+        .help(label)
     }
-    .controlSize(.large)
-    .buttonStyle(.borderedProminent)
-    .disabled(
-      !isConnected && !isConnecting
-        && (settings.windowsIP.isEmpty || settings.securityKey.isEmpty)
-    )
-  }
+
+    private func hideKeys() {
+        showHostKey = false
+        showTargetKey = false
+    }
+
+    private func start(_ mode: PairingMode) {
+        hideKeys()
+        coordinator.connect(mode)
+    }
+
+    private var connections: some View {
+        Section("Connections") {
+            HStack {
+                Text(coordinator.connectionState.rawValue)
+                Spacer()
+                if coordinator.running {
+                    Text(settings.options.lastMode == .host ? "Hosting" : settings.target.address)
+                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Button("Refresh") { coordinator.refresh() }
+                    Button("Disconnect") { Task { await coordinator.disconnect() } }
+                }
+            }
+            if let warning = settings.storageWarning { Text(warning).foregroundStyle(.orange) }
+            if let error = coordinator.errorMessage { Text(error).foregroundStyle(.red) }
+            if coordinator.connectionState == .connected && !coordinator.isSharingEnabled {
+                Button("Grant Accessibility to share keyboard and mouse") {
+                    InputCapture.showPermissionAlert()
+                }
+            }
+            ForEach(coordinator.statuses.keys.sorted(), id: \.self) { name in
+                LabeledContent(name, value: coordinator.statuses[name] ?? "")
+            }
+            if let status = coordinator.lastActivity { Text(status).foregroundStyle(.secondary) }
+        }
+    }
+
+    private var appBehavior: some View {
+        @Bindable var settings = settings
+        return Section("App behavior") {
+            Toggle("Auto-connect on launch", isOn: $settings.options.autoConnect)
+            Toggle("Start at login", isOn: Binding(get: { settings.options.startAtLogin }, set: setLoginItem))
+            if let loginError { Text(loginError).foregroundStyle(.red) }
+            Toggle("Show in menu bar", isOn: $settings.options.showInMenuBar)
+            Toggle("Hide Dock icon", isOn: $settings.options.hideDockIcon).disabled(
+                !settings.options.showInMenuBar)
+            Toggle("Check for updates", isOn: $settings.options.checkForUpdates)
+            if settings.options.checkForUpdates {
+                if let url = VersionChecker.shared.releaseURL,
+                    let version = VersionChecker.shared.latestVersion
+                {
+                    Link("Download \(version)", destination: url)
+                } else if VersionChecker.shared.hasFailed {
+                    Button("Retry update check") { VersionChecker.shared.checkIfNeeded() }
+                }
+            }
+        }
+    }
+
+    private func setLoginItem(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            settings.options.startAtLogin = enabled
+            loginError = nil
+        } catch { loginError = error.localizedDescription }
+    }
 }

@@ -1,125 +1,83 @@
 import SwiftUI
+import UserNotifications
 
 struct AdvancedView: View {
-  @Environment(SettingsStore.self) private var settings
+    @Environment(SettingsStore.self) private var settings
+    @Environment(AppCoordinator.self) private var coordinator
 
-  var body: some View {
-    @Bindable var settings = settings
-
-    Form {
-      Section("Advanced Mouse Settings") {
-        VStack(alignment: .leading, spacing: 4) {
-          Toggle("Move mouse relatively", isOn: $settings.moveMouseRelatively)
-          Text(
-            "Use this option when remote machine's monitor settings are different, or remote machine has multiple monitors"
-          )
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        }
-
-        VStack(alignment: .leading, spacing: 4) {
-          Toggle("Block mouse at screen corners", isOn: $settings.blockMouseAtCorners)
-          Text("To avoid accident machine-switch at screen corners")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-
-        VStack(alignment: .leading, spacing: 4) {
-          Toggle("Hide mouse at screen edge", isOn: $settings.hideMouseAtScreenEdge)
-          Text(
-            "Hide the cursor at the top edge when switching to another machine, and take focus from full-screen apps to ensure keyboard input is redirected"
-          )
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        }
-
-        VStack(alignment: .leading, spacing: 4) {
-          Toggle(
-            "Disable Easy Mouse when an application is running in full screen",
-            isOn: $settings.disableEasyMouseInFullscreen)
-          Text(
-            "Prevent Easy Mouse from moving to another machine when an application is in full-screen mode"
-          )
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        }
-      }
-
-      Section("Security & Power") {
-        Toggle("Same Subnet Only", isOn: $settings.sameSubnetOnly)
-        Text("Only allow connections from machines on the same local subnet.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-
-        Toggle("Validate Remote IP (DNS)", isOn: $settings.validateRemoteIP)
-        Text("Perform reverse DNS lookup to verify the remote machine's hostname.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-
-        Toggle("Block Remote Screen Saver", isOn: $settings.blockScreenSaver)
-        Text("Periodically send 'Awake' packets to prevent the remote screen from sleeping while you are active.")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-      }
-
-      Section("About") {
-        HStack {
-          Text("Version")
-          Spacer()
-          if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-            Text(version)
-              .foregroundStyle(.secondary)
-          } else {
-            Text("Unknown")
-              .foregroundStyle(.secondary)
-          }
-        }
-        HStack {
-          Text("Author")
-          Spacer()
-          Text("Somiona")
-            .foregroundStyle(.secondary)
-        }
-        HStack {
-          Text("GitHub")
-          Spacer()
-          Button {
-            if let url = URL(string: "https://github.com/Somiona/mwb-client-macos") {
-              NSWorkspace.shared.open(url)
+    var body: some View {
+        @Bindable var settings = settings
+        Form {
+            Section("Mouse") {
+                Picker("Easy Mouse", selection: $settings.options.easyMouse) {
+                    Text("Enabled").tag(EasyMouse.enabled)
+                    Text("Hold Control").tag(EasyMouse.control)
+                    Text("Hold Shift").tag(EasyMouse.shift)
+                    Text("Disabled").tag(EasyMouse.disabled)
+                }
+                Toggle("Move mouse relatively", isOn: $settings.options.relative)
+                Toggle("Block mouse at screen corners", isOn: $settings.options.blockCorners)
+                Toggle("Hide cursor when controlling another computer", isOn: $settings.options.hideCursor)
+                Toggle("Draw a cursor for remote input", isOn: $settings.options.drawCursor)
+                Toggle("Disable switching from full-screen apps", isOn: $settings.options.blockFullscreen)
+                if settings.options.blockFullscreen {
+                    TextField(
+                        "Except bundle IDs", text: $settings.options.fullscreenExceptions,
+                        prompt: Text("Space separated"))
+                }
             }
-          } label: {
-            Text("github.com/Somiona/mwb-client-macos")
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(.blue)
-        }
-        VStack(alignment: .leading, spacing: 4) {
-          Text("Disclaimer")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-          Text(
-            "This project is independent and is not affiliated with or endorsed by Microsoft. It interoperates with the PowerToys Mouse Without Borders protocol by studying the published open-source implementation at microsoft/PowerToys."
-          )
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        }
-      }
-
-      Section("Developer") {
-        VStack(alignment: .leading, spacing: 4) {
-          Toggle("Enable Debug Logging", isOn: $settings.debugLogging)
-          Text(
-            "Emits verbose protocol and connection logs to Console.app for troubleshooting. Leave off for better performance."
-          )
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        }
-
-        LogConsoleView()
-      }
+            Section {
+                Picker("Control + Option", selection: $settings.options.shortcuts.functionKeys) {
+                    Text("F1 – F4").tag(true)
+                    Text("1 – 4").tag(false)
+                }
+                letter("Toggle Easy Mouse", $settings.options.shortcuts.easy)
+                letter("Refresh connections", $settings.options.shortcuts.refresh)
+                letter("Control all computers", $settings.options.shortcuts.all)
+                letter("Lock all computers twice within ½ second", $settings.options.shortcuts.lock)
+            } header: {
+                Text("Shortcuts")
+            } footer: {
+                Text(
+                    "Add Command + Control + Option to each letter. Use Control + Option + Escape to return to this Mac."
+                )
+            }
+            Section("Network") {
+                Group {
+                    Toggle("Same subnet only", isOn: $settings.options.sameSubnet)
+                    Toggle("Validate remote IP using DNS", isOn: $settings.options.reverseDNS)
+                    TextField(
+                        "Name and IP mappings", text: $settings.options.mappings,
+                        prompt: Text("PC-NAME 192.168.1.10"), axis: .vertical
+                    )
+                    .lineLimit(2...5)
+                }.disabled(coordinator.running)
+                Toggle("Block screen savers on other computers", isOn: $settings.options.blockScreenSaver)
+                Toggle("Show clipboard and connection notifications", isOn: $settings.options.showStatus)
+                    .onChange(of: settings.options.showStatus) {
+                        if settings.options.showStatus {
+                            UNUserNotificationCenter.current().requestAuthorization(options: .alert) { _, _ in }
+                        }
+                    }
+            }
+            Section("Diagnostics") {
+                Toggle("Log connection status", isOn: $settings.options.debugLogging)
+                LogConsoleView()
+            }
+            Section("About") {
+                Link(
+                    "MWB Client on GitHub",
+                    destination: URL(string: "https://github.com/Somiona/mwb-client-macos")!)
+                Text("Independent client for Microsoft PowerToys Mouse Without Borders.").foregroundStyle(
+                    .secondary)
+            }
+        }.formStyle(.grouped).navigationTitle("Advanced")
     }
-    .formStyle(.grouped)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    .navigationTitle("Advanced")
-  }
+
+    private func letter(_ title: String, _ binding: Binding<String>) -> some View {
+        Picker(title, selection: binding) {
+            Text("Off").tag("")
+            ForEach(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ").map(String.init), id: \.self) { Text($0).tag($0) }
+        }
+    }
 }

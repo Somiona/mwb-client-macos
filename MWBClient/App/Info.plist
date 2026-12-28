@@ -18,5 +18,9 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Save files dropped from a paired computer in Desktop/MouseWithoutBorders.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Connect to computers paired with Mouse Without Borders for input and clipboard sharing.</string>
 </dict>
 </plist>

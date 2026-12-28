@@ -1,859 +1,386 @@
-import AppKit
 import Foundation
 import Network
-import os.log
-import Security
 
-// MARK: - Connection State
-
-enum ConnectionState: Sendable, Equatable {
-    case disconnected
-    case connecting
-    case handshaking
-    case connected
-    case reconnecting
+struct NodeConfiguration: Sendable {
+    let local: Machine
+    let key: String
+    var generated = false
+    var seed = ""
+    var policy = NetworkPolicy()
+    var clipboard = ClipboardPolicy()
+    var port = MWBConstants.clipboardPort
+    var remotePort = MWBConstants.clipboardPort
+    var loopbackOnly = false
+    var desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0].appendingPathComponent(
+        "MouseWithoutBorders")
+    var staging = FileManager.default.temporaryDirectory.appendingPathComponent("MWB Clipboard")
 }
 
-// MARK: - Connection Error Type
-
-/// Categorizes why a connection attempt failed, used for UI error messages.
-enum ConnectionFailureReason: Sendable, Equatable {
-    case none
-    case connectionRefused
-    case timeout
-    case handshakeFailed
-    case hostUnreachable
-    case cancelled
-    case unknown(String)
+enum NodeEvent: Sendable {
+    case listening
+    case peers([Machine], Layout)
+    case status(String, String)
+    case failure(String)
+    case packet(Machine, MWBPacket)
+    case clipboard(ClipboardContent, ClipboardAction)
+    case clipboardFailure(String)
+    case transferred
 }
 
-// MARK: - NetworkManager
+enum NodeCommand: Sendable {
+    case send(MWBPacket)
+    case layout(Layout)
+    case activity(Bool)
+    case refresh
+    case clipboard(ClipboardCommand)
+}
+
+enum ClipboardCommand: Sendable {
+    case share(ClipboardContent?)
+    case policy(ClipboardPolicy)
+    case switched(MachineID)
+    case drag(URL, MachineID)
+    case released
+    case cancelDrag
+    case drop(MachineID)
+    case capture(Data, MachineID)
+}
 
 actor NetworkManager {
+    nonisolated let events: AsyncStream<NodeEvent>
+    private let output: AsyncStream<NodeEvent>.Continuation
+    private nonisolated let commands = AsyncStream<NodeCommand>.makeStream()
+    let config: NodeConfiguration
+    var local: Machine { config.local }
+    private var layout: Layout
+    private var magic: UInt32 = 0
+    private var generated: Bool
+    private var running = false
+    private var listeners: [Channel: NWListener] = [:]
+    private var ready = Set<Channel>()
+    private var workers: [Task<Void, Never>] = []
+    private var attempts = Set<String>()
+    private var addresses: [String: String] = [:]
+    private var seedPeer: String?
+    private var removed = Set<String>()
+    private var sockets: [ObjectIdentifier: NWConnection] = [:]
+    private var links: [ObjectIdentifier: MessageLink] = [:]
+    private var dedup: [MachineID: PackageDeduplicator] = [:]
+    private var serial = UInt32.random(in: 1..<0x7fff_ffff)
+    private var active = false
+    var transfers = ClipboardSession()
 
-    /// Toggle to enable verbose logging of every connection step.
-    /// Set to true for debugging, false for release.
+    init(_ config: NodeConfiguration, layout: Layout) {
+        self.config = config
+        self.layout = layout
+        generated = config.generated
+        transfers.policy = config.clipboard
+        let channel = AsyncStream<NodeEvent>.makeStream()
+        events = channel.stream
+        output = channel.continuation
+    }
 
-    // MARK: Public State
+    nonisolated func submit(_ command: NodeCommand) { commands.continuation.yield(command) }
+    func emit(_ event: NodeEvent) { output.yield(event) }
 
-    private(set) var state: ConnectionState = .disconnected {
-        didSet {
-            mwbDebug(MWBLog.network, "Connection state: \(String(describing: oldValue)) -> \(String(describing: self.state))")
+    func start() throws {
+        guard !running else { return }
+        guard Machine.validName(local.name), local.id != .none, local.id != .all else { throw WireError.identity }
+        guard MWBCrypto.validKey(config.key) else { throw WireError.key }
+        magic = MWBCrypto.magic(config.key)
+        layout.include(local.name)
+        for channel in Channel.allCases {
+            let parameters = NWConnection.mwbParameters()
+            if config.loopbackOnly { parameters.requiredInterfaceType = .loopback }
+            parameters.allowLocalEndpointReuse = true
+            let port = config.port + (channel == .messages ? 1 : 0)
+            let listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+            listener.newConnectionHandler = { [weak self] socket in
+                Task { await self?.accept(socket, channel: channel) }
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                Task { await self?.listenerChanged(channel, state) }
+            }
+            listeners[channel] = listener
         }
-    }
-    private(set) var machineID: MachineID = .none
-    private(set) var connectedMachineName: String = ""
-    private(set) var magicHash: UInt32 = 0
-
-    /// The reason the last connection attempt failed. Reset on successful connection.
-    private(set) var failureReason: ConnectionFailureReason = .none
-
-    // MARK: Configuration
-
-    private let host: String
-    private let port: UInt16
-    private let securityKey: String
-    private let localMachineName: String
-    private let screenWidth: UInt16
-    private let screenHeight: UInt16
-
-    // MARK: Crypto & Protocol State
-
-    private var crypto: MWBCrypto
-    private var handshakeHandler = HandshakeHandler()
-
-    // MARK: Connection
-
-    private var connection: NWConnection?
-    private var receiveTask: Task<Void, Never>?
-    private var reconnectTask: Task<Void, Never>?
-    private var heartbeatMonitorTask: Task<Void, Never>?
-    private var intentionalDisconnect = false
-    private var dedup = PackageDeduplicator()
-    private var nextPacketID: UInt32 = UInt32.random(in: 1..<0x7FFFFFFF)
-
-    // MARK: Heartbeat Timeout Tracking
-
-    private var lastHeartbeatReceived: ContinuousClock.Instant = .now
-
-    // MARK: State Stream
-
-    private var stateContinuation: AsyncStream<ConnectionState>.Continuation?
-
-    /// Stream of connection state changes. Consumers can iterate with `for await`.
-    private let _stateStream = AsyncStream<ConnectionState>.makeStream()
-
-    var stateStream: AsyncStream<ConnectionState> {
-        _stateStream.stream
-    }
-
-    // MARK: Callbacks
-
-    var onMouse: MouseCallback?
-    var onKeyboard: KeyboardCallback?
-    var onClipboard: ClipboardCallback?
-    var onNextMachine: (@Sendable (MachineID, Int32, Int32) -> Void)?
-    var onMatrixUpdate: (@Sendable ([String], Bool, Bool) -> Void)?
-
-    /// Sets all four callbacks in a single actor-isolated call.
-    func setCallbacks(
-        onMouse: MouseCallback?,
-        onKeyboard: KeyboardCallback?,
-        onClipboard: ClipboardCallback? = nil,
-        onNextMachine: (@Sendable (MachineID, Int32, Int32) -> Void)? = nil,
-        onMatrixUpdate: (@Sendable ([String], Bool, Bool) -> Void)? = nil
-    ) {
-        self.onMouse = onMouse
-        self.onKeyboard = onKeyboard
-        self.onClipboard = onClipboard
-        self.onNextMachine = onNextMachine
-        self.onMatrixUpdate = onMatrixUpdate
-    }
-
-    // MARK: Init
-
-    init(
-        host: String,
-        port: UInt16 = MWBConstants.inputPort,
-        securityKey: String,
-        machineID: MachineID,
-        machineName: String = Host.current().localizedName ?? "Mac",
-        screenWidth: UInt16 = UInt16(NSScreen.main?.frame.width ?? 1920),
-        screenHeight: UInt16 = UInt16(NSScreen.main?.frame.height ?? 1080)
-    ) {
-        self.host = host
-        self.port = port
-        self.securityKey = securityKey
-        self.machineID = machineID
-        self.localMachineName = machineName
-        self.screenWidth = screenWidth
-        self.screenHeight = screenHeight
-        self.crypto = MWBCrypto(securityKey: securityKey)
-        self.magicHash = crypto.get24BitHash()
-        self.stateContinuation = _stateStream.continuation
-    }
-
-    /// Updates the connection state and yields the new state to all stream consumers.
-    private func updateState(_ newState: ConnectionState) {
-        state = newState
-        stateContinuation?.yield(newState)
-    }
-
-    // Note: deinit cannot call actor-isolated methods.
-    // Callers must call disconnect() before releasing the actor.
-
-    // MARK: Connect / Disconnect
-
-    func connect() {
-        guard state == .disconnected || state == .reconnecting else { return }
-
-        intentionalDisconnect = false
-        mwbDebug(MWBLog.network, "Connecting to \(self.host):\(self.port)")
-        failureReason = .none
-        updateState(.connecting)
-
-        let endpointHost = NWEndpoint.Host(host)
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else { return }
-
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
-
-        connection = NWConnection(host: endpointHost, port: endpointPort, using: params)
-
-        guard let conn = connection else { return }
-
-        conn.start(queue: .global(qos: .userInitiated))
-
-        startReceiveLoop()
-    }
-
-    func disconnect() {
-        mwbDebug(MWBLog.network, "Disconnecting")
-        intentionalDisconnect = true
-        failureReason = .none
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        heartbeatMonitorTask?.cancel()
-        heartbeatMonitorTask = nil
-        receiveTask?.cancel()
-        receiveTask = nil
-        connection?.cancel()
-        connection = nil
-        dedup.reset()
-        updateState(.disconnected)
-    }
-
-    /// Sends a ByeBye packet (type 4) to the remote machine to gracefully announce disconnection.
-    func sendByeBye() async {
-        guard state == .connected else { return }
-        
-        var packet = MWBPacket()
-        packet.type = PackageType.byeBye.rawValue
-        packet.src = machineID
-        packet.des = MWBConstants.broadcastDestination
-        
-        let nameData = HandshakeHandler.encodeMachineName(localMachineName)
-        var fullData = packet.data
-        fullData.replaceSubrange(16..<48, with: nameData)
-        packet.data = fullData
-        
-        // We use a manual send here because sendPacket() only works if state is .connected,
-        // and we want to ensure it's sent even if we are about to transition state.
-        if let conn = connection {
-            packet.id = nextPacketID
-            nextPacketID &+= 1
-            packet.setMagic(magicHash)
-            _ = packet.computeChecksum()
-            
-            let data = packet.transmittedData
-            let encrypted = crypto.encrypt(padToBlock(data))
-            
-            // Send synchronously-ish (await completion) to ensure it's on the wire before process exits
-            try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                conn.send(content: encrypted, completion: .contentProcessed { error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume()
+        running = true
+        for listener in listeners.values { listener.start(queue: .global(qos: .userInitiated)) }
+        workers = [
+            Task {
+                for await command in commands.stream {
+                    if !running { break }
+                    handle(command)
+                }
+            },
+            Task {
+                var ticks = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(5))
+                    if Task.isCancelled { break }
+                    transfers.expire()
+                    maintainConnections()
+                    ticks += 1
+                    if ticks % 12 == 0 {
+                        send(local.announce(active ? .awake : .heartbeat))
+                        active = false
                     }
-                })
-            }
-        }
-    }
-
-    // MARK: Send
-
-    func sendPacket(_ packet: MWBPacket) {
-        guard let conn = connection, state == .connected else { return }
-
-        var mutablePacket = packet
-        mutablePacket.id = nextPacketID
-        nextPacketID &+= 1
-        
-        mutablePacket.setMagic(magicHash)
-        _ = mutablePacket.computeChecksum()
-
-        let data = mutablePacket.transmittedData
-        let encrypted = crypto.encrypt(padToBlock(data))
-
-        conn.send(content: encrypted, completion: .contentProcessed { error in
-            if let error {
-                mwbError(MWBLog.network, "Send failed: \(error.localizedDescription)")
-            }
-        })
-    }
-
-    // MARK: Internal - Receive Loop
-
-    private func startReceiveLoop() {
-        receiveTask?.cancel()
-        receiveTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runConnectionSequence()
-        }
-    }
-
-    private func runConnectionSequence() async {
-        guard let conn = connection else {
-            mwbError(MWBLog.network, "No connection available")
-            updateState(.disconnected)
-            return
-        }
-
-        // Wait for TCP connection to establish
-        do {
-            mwbInfo(MWBLog.network, "Waiting for connection establish")
-            try await waitForConnection(conn)
-        } catch let error as NWError {
-            classifyAndLogConnectionError(error)
-            scheduleReconnect(reason: classifyNWError(error))
-            return
-        } catch is NetworkError {
-            mwbDebug(MWBLog.network, "Connection cancelled during wait")
-            updateState(.disconnected)
-            return
-        } catch {
-            mwbError(MWBLog.network, "Connection wait failed: \(error.localizedDescription)")
-            scheduleReconnect(reason: .unknown(error.localizedDescription))
-            return
-        }
-
-        // Phase 1: Noise exchange (matches Windows SendOrReceiveARandomDataBlockPerInitialIV)
-        updateState(.connecting)
-        do {
-            try await exchangeNoise(conn)
-        } catch {
-            mwbError(MWBLog.network, "Noise exchange failed: \(error.localizedDescription)")
-            disconnectDueToError(.handshakeFailed)
-            return
-        }
-
-        // Phase 2: Handshake
-        updateState(.handshaking)
-        handshakeHandler.start()
-        do {
-            try await performHandshake(conn)
-        } catch let error as NetworkError {
-            mwbError(MWBLog.network, "Handshake failed (NetworkError): \(error)")
-            disconnectDueToError(.handshakeFailed)
-            return
-        } catch let error as NWError {
-            mwbError(MWBLog.network, "Handshake failed (NWError): \(error)")
-            disconnectDueToError(.handshakeFailed)
-            return
-        } catch {
-            mwbError(MWBLog.network, "Handshake failed (unknown): \(type(of: error)) - \(error)")
-            disconnectDueToError(.handshakeFailed)
-            return
-        }
-
-        // Phase 2: Send identity
-        do {
-            try await sendIdentity(conn)
-        } catch {
-            mwbError(MWBLog.network, "Send identity failed: \(error.localizedDescription)")
-            scheduleReconnect(reason: .unknown(error.localizedDescription))
-            return
-        }
-
-        // Phase 3: Connected - enter receive pump
-        failureReason = .none
-        lastHeartbeatReceived = .now
-        updateState(.connected)
-        let now = MWBCrypto.stamp()
-        mwbDebug(MWBLog.network, "[\(now)] Connected successfully (ID: \(self.machineID))")
-        startHeartbeatMonitor()
-
-        await receivePump(conn)
-    }
-
-    private func waitForConnection(_ conn: NWConnection) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let flag = ResumeOnce()
-            conn.stateUpdateHandler = { newState in
-                guard !flag.fired else { return }
-                switch newState {
-                case .ready:
-                    flag.fired = true
-                    continuation.resume()
-                case .failed(let error):
-                    flag.fired = true
-                    continuation.resume(throwing: error)
-                case .cancelled:
-                    flag.fired = true
-                    continuation.resume(throwing: NetworkError.connectionCancelled)
-                default:
-                    break
                 }
+            },
+        ]
+    }
+
+    func stop() async {
+        running = false
+        commands.continuation.finish()
+        for worker in workers { worker.cancel() }
+        for listener in listeners.values { listener.cancel() }
+        transfers.reset()
+        send(MWBPacket(.byeBye))
+        let closing = Array(links.values)
+        let deadline = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            if Task.isCancelled { return }
+            for link in closing { link.socket.cancel() }
+        }
+        for link in closing { link.finish() }
+        for link in closing { await link.writer.value }
+        deadline.cancel()
+        for socket in sockets.values { socket.cancel() }
+        output.finish()
+    }
+
+    private func listenerChanged(_ channel: Channel, _ state: NWListener.State) {
+        guard running else { return }
+        switch state {
+        case .ready:
+            ready.insert(channel)
+            if ready.count == 2 {
+                emit(.listening)
+                maintainConnections()
             }
+        case .failed(let error): emit(.failure("Unable to listen on \(channel): \(error.localizedDescription)"))
+        default: break
         }
     }
 
-    // MARK: Noise Exchange
-
-    private func exchangeNoise(_ conn: NWConnection) async throws {
-        // Send 16 bytes of random encrypted data
-        var randomNoise = Data(count: MWBConstants.noiseSize)
-        randomNoise.withUnsafeMutableBytes { ptr in
-            _ = SecRandomCopyBytes(kSecRandomDefault, MWBConstants.noiseSize, ptr.baseAddress!)
-        }
-        let now = MWBCrypto.stamp()
-        mwbDebug(MWBLog.crypto, "[\(now)] [PHASE] noise-send: \(randomNoise.count) bytes plaintext")
-        let encryptedNoise = crypto.encrypt(padToBlock(randomNoise))
-        let now2 = MWBCrypto.stamp()
-        mwbDebug(MWBLog.crypto, "[\(now2)] [PHASE] noise-send: \(encryptedNoise.count) bytes ciphertext on wire")
-        try await conn.send(content: encryptedNoise)
-
-        // Receive 16 bytes of noise back
-        let receivedNoise = try await conn.receive(minimumIncompleteLength: MWBConstants.noiseSize, maximumLength: MWBConstants.noiseSize)
-        guard let noiseData = receivedNoise, noiseData.count == MWBConstants.noiseSize else {
-            throw NetworkError.invalidNoise
-        }
-        let now3 = MWBCrypto.stamp()
-        mwbDebug(MWBLog.crypto, "[\(now3)] [PHASE] noise-recv: \(noiseData.count) bytes ciphertext from wire")
-        _ = crypto.decrypt(padToBlock(noiseData))
-        let now4 = MWBCrypto.stamp()
-        mwbDebug(MWBLog.crypto, "[\(now4)] [PHASE] noise-recv: decrypted")
-    }
-
-    // MARK: Handshake
-
-    private func performHandshake(_ conn: NWConnection) async throws {
-        // Receive and respond to 10 challenges from the server
-        let now = MWBCrypto.stamp(); mwbDebug(MWBLog.crypto, "[\(now)] [PHASE] handshake-start: expecting \(MWBConstants.handshakeIterationCount) challenges")
-        for i in 0..<MWBConstants.handshakeIterationCount {
-            mwbDebug(MWBLog.network, "Handshake iteration \(i): waiting for challenge")
-
-            // Read first 32 bytes (encrypted)
-            let rawFirst = try await conn.receive(
-                minimumIncompleteLength: MWBConstants.smallPacketSize,
-                maximumLength: MWBConstants.smallPacketSize
-            )
-            guard let firstEncrypted = rawFirst, firstEncrypted.count == MWBConstants.smallPacketSize else {
-                throw NetworkError.handshakeFailed("incomplete challenge packet")
-            }
-
-            let firstDecrypted = crypto.decrypt(firstEncrypted)
-
-            // Check if this is a big packet — if so, read second 32 bytes
-            let packetType = firstDecrypted[0]
-            let isBig = PackageType(rawValue: packetType)?.isBig ?? ((packetType & 0x80) != 0)
-
-            let fullDecrypted: Data
-            if isBig {
-                let rawSecond = try await conn.receive(
-                    minimumIncompleteLength: MWBConstants.smallPacketSize,
-                    maximumLength: MWBConstants.smallPacketSize
-                )
-                guard let secondEncrypted = rawSecond, secondEncrypted.count == MWBConstants.smallPacketSize else {
-                    throw NetworkError.handshakeFailed("incomplete big packet second half")
-                }
-                let secondDecrypted = crypto.decrypt(secondEncrypted)
-                fullDecrypted = firstDecrypted + secondDecrypted
-            } else {
-                fullDecrypted = firstDecrypted
-            }
-
-            let challengePacket = MWBPacket(rawData: fullDecrypted)
-
-            guard challengePacket.packageType == .handshake else {
-                throw NetworkError.handshakeFailed("expected type 126, got \(challengePacket.type)")
-            }
-
-            // Build ACK (bitwise NOT of challenge data)
-            guard var ackPacket = handshakeHandler.receiveChallenge(challengePacket, localMachineName: localMachineName, localMachineID: machineID) else {
-                throw NetworkError.handshakeFailed("handshake handler rejected challenge")
-            }
-            ackPacket.setMagic(magicHash)
-            _ = ackPacket.computeChecksum()
-
-            // Encrypt and send ACK
-            let ackEncrypted = crypto.encrypt(padToBlock(ackPacket.transmittedData))
-            mwbDebug(MWBLog.network, "ACK \(i): type=\(ackPacket.type) m0=\(ackPacket.rawBytes[2]) m1=\(ackPacket.rawBytes[3]) cksum=\(ackPacket.rawBytes[1]) M1=\(ackPacket.dataUInt32(at: 0))")
-            try await conn.send(content: ackEncrypted)
-        }
-
-        guard handshakeHandler.completeIfReady() else {
-            throw NetworkError.handshakeFailed("handshake not complete after \(MWBConstants.handshakeIterationCount) iterations")
+    private var peers: [Machine] {
+        layout.slots.compactMap { name in
+            links.values.first { $0.peer.name.caseInsensitiveCompare(name) == .orderedSame }?.peer
         }
     }
 
-    // MARK: Identity
-
-    private func sendIdentity(_ conn: NWConnection) async throws {
-        let id = handshakeHandler.adoptedMachineID != .none ? handshakeHandler.adoptedMachineID : machineID
-        var identityPacket = HandshakeHandler.makeIdentityPacket(
-            machineName: localMachineName,
-            screenWidth: screenWidth,
-            screenHeight: screenHeight,
-            machineID: id
-        )
-        identityPacket.setMagic(magicHash)
-        _ = identityPacket.computeChecksum()
-
-        let txData = identityPacket.transmittedData
-        let now = MWBCrypto.stamp(); mwbDebug(MWBLog.crypto, "[\(now)] [PHASE] identity-send: \(txData.count) bytes plaintext, isBig=\(identityPacket.isBig), type=\(identityPacket.type)")
-        let encrypted = crypto.encrypt(padToBlock(txData))
-        let now2 = MWBCrypto.stamp(); mwbDebug(MWBLog.crypto, "[\(now2)] [PHASE] identity-send: \(encrypted.count) bytes ciphertext on wire")
-        try await conn.send(content: encrypted)
-        handshakeHandler.completeIdentity()
+    func link(to id: MachineID) -> MessageLink? {
+        links.values.first { $0.peer.id == id && $0.role == .client }
+            ?? links.values.first { $0.peer.id == id }
     }
 
-    // MARK: Receive Pump
+    private func maintainConnections() {
+        guard running, ready.count == 2 else { return }
+        let targets = layout.slots.filter { !$0.isEmpty && $0.caseInsensitiveCompare(local.name) != .orderedSame }
+        for name in targets {
+            let key = name.lowercased()
+            let seed = seedPeer?.lowercased() == key ? config.seed : nil
+            let host = config.policy.mappings[key] ?? addresses[key] ?? seed ?? name
+            if linkForName(name, role: .client) == nil { dial(host, name: name) }
+        }
+        if !config.seed.isEmpty && seedPeer == nil { dial(config.seed, name: nil) }
+    }
 
-    private func receivePump(_ conn: NWConnection) async {
-        while !Task.isCancelled {
+    private func linkForName(_ name: String, role: Role) -> MessageLink? {
+        links.values.first { $0.role == role && $0.peer.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    private func dial(_ host: String, name: String?) {
+        let address = config.policy.mappings[host.lowercased()] ?? host
+        if config.loopbackOnly && address != "127.0.0.1" { return }
+        guard attempts.insert(address.lowercased()).inserted else { return }
+        emit(.status(name ?? host, "Connecting"))
+        let socket = NWConnection.dial(address, port: config.remotePort + 1)
+        openMessage(socket, role: .client, host: address, expected: name)
+    }
+
+    private func accept(_ socket: NWConnection, channel: Channel) {
+        guard running else {
+            socket.cancel()
+            return
+        }
+        switch channel {
+        case .messages: openMessage(socket, role: .server)
+        case .clipboard: startTransfer(socket, request: nil)
+        }
+    }
+
+    private func openMessage(_ socket: NWConnection, role: Role, host: String = "", expected: String? = nil) {
+        let id = ObjectIdentifier(socket)
+        sockets[id] = socket
+        Task {
+            defer {
+                socket.cancel()
+                sockets[id] = nil
+                attempts.remove(host.lowercased())
+                retire(id)
+            }
             do {
-                // Read first 32 bytes
-                let firstChunk = try await conn.receive(
-                    minimumIncompleteLength: MWBConstants.smallPacketSize,
-                    maximumLength: MWBConstants.smallPacketSize
-                )
-
-                guard let firstData = firstChunk, firstData.count == MWBConstants.smallPacketSize else {
-                    let now = MWBCrypto.stamp()
-                    mwbDebug(MWBLog.network, "[\(now)] Receive pump: connection closed (no data)")
-                    break // Connection closed or error
+                let stream = try await AuthenticatedStream.open(
+                    socket, role: role, channel: .messages, key: config.key)
+                let peer = try await stream.identify(local, magic: magic)
+                let address = try await config.policy.validate(socket, name: peer.name)
+                guard running else { return }
+                if let expected, expected.caseInsensitiveCompare(peer.name) != .orderedSame {
+                    throw WireError.identity
                 }
-
-                let firstDecrypted = crypto.decrypt(padToBlock(firstData))
-
-                // Determine if this is a "big" packet by checking the type byte
-                let packetType = firstDecrypted[0]
-                let isBig = PackageType(rawValue: packetType)?.isBig ?? ((packetType & 0x80) != 0)
-
-                var fullData: Data
-                if isBig {
-                    // Read second 32 bytes
-                    let secondChunk = try await conn.receive(
-                        minimumIncompleteLength: MWBConstants.smallPacketSize,
-                        maximumLength: MWBConstants.smallPacketSize
-                    )
-
-                    guard let secondData = secondChunk, secondData.count == MWBConstants.smallPacketSize else {
-                        mwbWarning(MWBLog.network, "Receive pump: incomplete big packet (partial read)")
-                        break
-                    }
-
-                    let secondDecrypted = crypto.decrypt(padToBlock(secondData))
-                    fullData = firstDecrypted + secondDecrypted
-                } else {
-                    fullData = firstDecrypted
+                if role == .client && (expected == nil || host.caseInsensitiveCompare(config.seed) == .orderedSame)
+                {
+                    seedPeer = peer.name
                 }
-
-                let packet = MWBPacket(rawData: fullData)
-                mwbDebug(MWBLog.network, "receivePump: received type \(packet.type) in state \(String(describing: self.state))")
-                guard packet.validateChecksum() else {
-                    mwbWarning(MWBLog.network, "Receive pump: invalid checksum, skipping packet")
-                    continue
-                }
-                guard packet.validateMagic(magicHash) else {
-                    mwbWarning(MWBLog.network, "Receive pump: invalid magic, skipping packet")
-                    continue
-                }
-
-                dispatchPacket(packet)
-                mwbDebug(MWBLog.network, "Receive pump: got packet type=\(packet.type) src=\(packet.src) des=\(packet.des)")
-
+                if linkForName(peer.name, role: role) != nil { return }
+                try register(stream, peer: peer, address: address, role: role)
+                try await receive(stream, from: peer)
             } catch {
-                mwbError(MWBLog.network, "Receive pump error: \(error.localizedDescription)")
-                break
+                if running && links[id] == nil {
+                    if let expected { addresses[expected.lowercased()] = nil }
+                    emit(.status(expected ?? (host.isEmpty ? "Incoming" : host), error.localizedDescription))
+                }
             }
-        }
-
-        // If we exit the pump while still "connected", schedule reconnect
-        if state == .connected {
-            mwbDebug(MWBLog.network, "Receive pump exited while connected, scheduling reconnect")
-            scheduleReconnect(reason: .unknown("Connection lost"))
         }
     }
 
-    // MARK: Packet Dispatch
+    private func register(_ stream: AuthenticatedStream, peer: Machine, address: String, role: Role) throws {
+        guard peer.id != local.id, peer.name.caseInsensitiveCompare(local.name) != .orderedSame,
+            !removed.contains(peer.name.lowercased())
+        else { throw WireError.identity }
+        for known in peers {
+            let sameName = known.name.caseInsensitiveCompare(peer.name) == .orderedSame
+            if sameName != (known.id == peer.id) { throw WireError.identity }
+        }
+        let new = layout.index(peer.name) == nil
+        layout.include(peer.name)
+        guard layout.index(peer.name) != nil else { throw WireError.busy }
+        let link = MessageLink(stream, peer, address, role)
+        addresses[peer.name.lowercased()] = link.address
+        links[ObjectIdentifier(link.socket)] = link
+        emit(.peers(peers, layout))
+        send(local.announce(generated ? .heartbeatEx : .heartbeat, to: peer.id))
+        if new && link.role == .server { layout.messages.forEach(send) }
+    }
 
-    private func dispatchPacket(_ packet: MWBPacket) {
-        guard let type = packet.packageType else { return }
+    private func retire(_ id: ObjectIdentifier) {
+        guard let link = links.removeValue(forKey: id) else { return }
+        link.finish()
+        let peer = link.peer
+        if self.link(to: peer.id) == nil {
+            dedup[peer.id] = nil
+            transfers.disconnected(peer.id)
+            if links.isEmpty { transfers.reset() }
+            if seedPeer == peer.name { addresses[peer.name.lowercased()] = nil }
+            if running {
+                emit(.status(peer.name, "Disconnected"))
+                emit(.peers(peers, layout))
+            }
+        }
+    }
 
-        // Skip dedup for certain packet types (per PowerToys Receiver.cs)
-        let exemptFromDedup: Set<PackageType> = [.handshake, .handshakeAck, .clipboardText, .clipboardImage]
-        if !exemptFromDedup.contains(type) {
-            if dedup.isDuplicate(packet.id) {
-                mwbDebug(MWBLog.network, "Dedup: dropping duplicate packet id=\(packet.id)")
+    private var broadcastLinks: [MessageLink] {
+        peers.compactMap { link(to: $0.id) }
+    }
+
+    private func frame(_ packet: MWBPacket) -> Data {
+        var result = packet
+        if result.src == .none { result.src = local.id }
+        serial &+= 1
+        result.id = serial
+        return result.framed(magic: magic)
+    }
+
+    func send(_ packet: MWBPacket) {
+        let bytes = frame(packet)
+        if packet.des == .all {
+            for link in broadcastLinks { link.enqueue(.message(bytes)) }
+        } else {
+            link(to: packet.des)?.enqueue(.message(bytes))
+        }
+    }
+
+    private func handle(_ command: NodeCommand) {
+        switch command {
+        case .send(let packet): send(packet)
+        case .activity(let enabled): active = enabled
+        case .layout(let updated):
+            updated.messages.forEach(send)
+            apply(updated)
+        case .refresh:
+            transfers.reset()
+            for socket in sockets.values { socket.cancel() }
+            addresses.removeAll()
+            if let seedPeer, !removed.contains(seedPeer.lowercased()) { self.seedPeer = nil }
+            maintainConnections()
+        case .clipboard(let action): handleClipboard(action)
+        }
+    }
+
+    private func apply(_ updated: Layout) {
+        guard updated != layout, updated.index(local.name) != nil else { return }
+        for name in layout.slots where !name.isEmpty && updated.index(name) == nil {
+            removed.insert(name.lowercased())
+        }
+        removed.subtract(updated.slots.map { $0.lowercased() })
+        layout = updated
+        for link in links.values where layout.index(link.peer.name) == nil {
+            link.socket.cancel()
+        }
+        emit(.peers(peers, layout))
+        maintainConnections()
+    }
+
+    private func receive(_ stream: AuthenticatedStream, from peer: Machine) async throws {
+        var matrix = MatrixReceiver()
+        var clipboard = InlineClipboard()
+        while running {
+            let packet = try await stream.readMessage(magic: magic)
+            guard running, let type = packet.packageType else { break }
+            guard packet.des == local.id || packet.des == .all else { continue }
+            guard type != .handshake && type != .handshakeAck else { throw WireError.invalidMessage }
+            if type == .clipboardText || type == .clipboardImage {
+                try clipboard.append(packet)
+                continue
+            }
+            let completeLayout = type == .matrix ? matrix.accept(packet) : nil
+            let content = type == .clipboardDataEnd ? clipboard.finish() : nil
+            if dedup[peer.id, default: PackageDeduplicator()].isDuplicate(packet.id) { continue }
+            switch type {
+            case .byeBye:
+                // A peer can have an incoming and an outgoing socket. ByeBye retires both.
+                for (id, link) in links where link.peer.id == peer.id {
+                    link.socket.cancel()
+                    retire(id)
+                }
                 return
-            }
-        }
-
-        // Track heartbeat timestamp for timeout monitoring
-        let heartbeatTypes: Set<PackageType> = [.heartbeat, .heartbeatEx, .heartbeatExL2, .heartbeatExL3]
-        if heartbeatTypes.contains(type) {
-            lastHeartbeatReceived = .now
-        }
-
-        switch type {
-        case .mouse:
-            let mouseData = MouseData(from: packet)
-            onMouse?(mouseData)
-
-        case .nextMachine:
-            let mouseData = MouseData(from: packet)
-            let targetMachineID = MachineID(rawValue: UInt32(bitPattern: mouseData.wheelDelta))
-            mwbDebug(MWBLog.network, "Received NextMachine: target=\(targetMachineID.rawValue), pos=(\(mouseData.x),\(mouseData.y))")
-            onNextMachine?(targetMachineID, mouseData.x, mouseData.y)
-
-        case .keyboard:
-            let keyData = KeyboardData(from: packet)
-            onKeyboard?(keyData)
-
-        case .handshake:
-            // Re-handshake during active session
-            handleRehandshake(packet)
-
-        case .heartbeatEx:
-            // Remote generated a new key - acknowledge with Heartbeat_ex_l2
-            let nameBytes = packet.data[16..<48]
-            if let name = String(data: Data(nameBytes), encoding: .ascii) {
-                let trimmed = name.trimmingCharacters(in: .whitespaces)
-                connectedMachineName = trimmed
-                _ = MachinePool.shared.learnMachine(trimmed)
-                _ = MachinePool.shared.tryUpdateMachineID(name: trimmed, id: packet.src, updateTimestamp: true)
-            }
-            mwbDebug(MWBLog.network, "Received Heartbeat_ex from remote, sending Heartbeat_ex_l2")
-            var l2 = MWBPacket()
-            l2.type = PackageType.heartbeatExL2.rawValue
-            l2.id = packet.id
-            l2.src = machineID
-            l2.des = packet.src
-            l2.data = packet.data
-            l2.setMagic(magicHash)
-            _ = l2.computeChecksum()
-            sendPacket(l2)
-
-        case .matrix:
-             mwbDebug(MWBLog.network, "Processing matrix packet: src=\(packet.src.rawValue), name=\(packet.machineName)")
-            MachinePool.shared.updateMachineMatrix(packetType: packet.type, src: packet.src, machineName: packet.machineName)
-            
-            if packet.src.rawValue == 4 {
-                // Packet 4 is the final packet. Flags were handled in updateMachineMatrix.
-                let matrix = MachinePool.shared.machineMatrix
-                let matrixCircle = MachinePool.shared.matrixCircle
-                let matrixOneRow = MachinePool.shared.matrixOneRow
-                
-                mwbDebug(MWBLog.network, "Matrix complete: \(matrix), circle=\(matrixCircle), oneRow=\(matrixOneRow)")
-                
-                if let callback = onMatrixUpdate {
-                    mwbDebug(MWBLog.network, "Triggering onMatrixUpdate callback")
-                    callback(matrix, matrixOneRow, matrixCircle)
-                }
-                
-                mwbDebug(MWBLog.network, "Received complete matrix update: \(matrix), oneRow: \(matrixOneRow), circle: \(matrixCircle)")
-            }
-
-        case .clipboard, .clipboardText, .clipboardImage, .clipboardDataEnd,
-             .clipboardAsk, .clipboardPush, .clipboardDragDrop, .clipboardDragDropOperation, .clipboardDragDropEnd:
-            if type == .clipboardDragDropOperation {
-                Task { @MainActor in
-                    DragDropManager.shared.handleRemoteDragAnnounced()
-                }
-            } else if type == .clipboardDragDropEnd {
-                Task { @MainActor in
-                    DragDropManager.shared.handleRemoteDragEnded()
-                }
-            }
-            onClipboard?(packet)
-
-        case .heartbeat:
-            // Update remote machine name from heartbeat payload
-            connectedMachineName = packet.machineName
-            break
-
-        case .heartbeatExL2:
-            // Remote acknowledged our key generation - send confirmation with Heartbeat_ex_l3
-            mwbDebug(MWBLog.network, "Received Heartbeat_ex_l2 from remote, sending Heartbeat_ex_l3")
-            var l3 = MWBPacket()
-            l3.type = PackageType.heartbeatExL3.rawValue
-            l3.id = packet.id
-            l3.src = machineID
-            l3.des = packet.src
-            l3.data = packet.data
-            l3.setMagic(magicHash)
-            _ = l3.computeChecksum()
-            sendPacket(l3)
-
-        case .heartbeatExL3:
-            // Key agreement complete
-            mwbDebug(MWBLog.network, "Key agreement complete with remote machine")
-
-        case .byeBye:
-            mwbDebug(MWBLog.network, "Received ByeBye packet from remote, disconnecting")
-            updateState(.disconnected)
-
-        case .hi:
-            mwbDebug(MWBLog.network, "Received Hi packet from remote")
-
-        default:
-            break
-        }
-    }
-
-    // MARK: Heartbeat Timeout Monitor
-
-    private func startHeartbeatMonitor() {
-        heartbeatMonitorTask?.cancel()
-        heartbeatMonitorTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: MWBConstants.heartbeatCheckInterval)
-                } catch {
-                    return // Cancelled
-                }
-                guard !Task.isCancelled, let self else { return }
-                let timeout = await self.checkHeartbeatTimeout()
-                if timeout {
-                    return
-                }
+            case .hello: send(local.announce(.heartbeat, to: peer.id))
+            case .heartbeatEx, .heartbeat:
+                generated = generated || type == .heartbeatEx
+                if generated { send(local.announce(.heartbeatExL2)) }
+            case .heartbeatExL2:
+                generated = true
+                send(local.announce(.heartbeatExL3))
+            case .heartbeatExL3: generated = true
+            case .matrix:
+                if let completeLayout { apply(completeLayout) }
+            case .clipboardDataEnd:
+                transfers.pending = nil
+                transfers.copy = nil
+                if let content, transfers.policy.permits(content.kind) { emit(.clipboard(content, .paste)) }
+            case .clipboard, .machineSwitched, .clipboardAsk, .clipboardCapture:
+                clipboardSignal(packet, peer: peer)
+            case .clipboardDragDropOperation where packet.des != local.id: break
+            default: emit(.packet(peer, packet))
             }
         }
     }
 
-    private func checkHeartbeatTimeout() -> Bool {
-        let elapsed = ContinuousClock.Instant.now - lastHeartbeatReceived
-        if elapsed > .seconds(MWBConstants.heartbeatTimeout) {
-            mwbWarning(MWBLog.network, "Heartbeat timeout: no heartbeat received for >\(MWBConstants.heartbeatTimeout)s, disconnecting")
-            scheduleReconnect(reason: .timeout)
-            return true
-        }
-        return false
+    func inline(_ type: PackageType, bytes: Data) {
+        let first = serial &+ 1
+        serial &+= UInt32((bytes.count + 47) / 48 + 1)
+        let message = MessageWrite.clipboard(type, bytes, sender: local.id, firstID: first, magic: magic)
+        for link in broadcastLinks { link.enqueue(message) }
     }
-
-    private func stopHeartbeatMonitor() {
-        heartbeatMonitorTask?.cancel()
-        heartbeatMonitorTask = nil
-    }
-
-    // MARK: Re-handshake
-
-    private func handleRehandshake(_ packet: MWBPacket) {
-        guard var ack = handshakeHandler.receiveChallenge(packet, localMachineName: localMachineName, localMachineID: machineID) else {
-            mwbWarning(MWBLog.network, "Re-handshake: handler rejected challenge")
-            return
-        }
-        ack.setMagic(magicHash)
-        _ = ack.computeChecksum()
-
-        guard let conn = connection else { return }
-        let encrypted = crypto.encrypt(padToBlock(ack.transmittedData))
-        conn.send(content: encrypted, completion: .contentProcessed { error in
-            if let error {
-                mwbError(MWBLog.network, "Re-handshake send failed: \(error.localizedDescription)")
-            }
-        })
-    }
-
-    // MARK: Reconnect
-
-    private func disconnectDueToError(_ reason: ConnectionFailureReason) {
-        guard !intentionalDisconnect else { return }
-        updateState(.disconnected)
-        failureReason = reason
-        crypto.reset()
-        handshakeHandler.reset()
-        connection?.cancel()
-        connection = nil
-        stopHeartbeatMonitor()
-        mwbDebug(MWBLog.network, "Disconnected due to error: \(String(describing: reason)), manual reconnect required")
-    }
-
-    private func scheduleReconnect(reason: ConnectionFailureReason = .unknown("Unknown")) {
-        guard !intentionalDisconnect else {
-            mwbDebug(MWBLog.network, "Skipping reconnect: intentional disconnect")
-            updateState(.disconnected)
-            return
-        }
-        updateState(.reconnecting)
-        failureReason = reason
-        crypto.reset()
-        handshakeHandler.reset()
-        stopHeartbeatMonitor()
-        mwbDebug(MWBLog.network, "Scheduling reconnect in \(MWBConstants.reconnectDelay)s, reason: \(String(describing: reason))")
-
-        connection?.cancel()
-        connection = nil
-
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await Task.sleep(nanoseconds: UInt64(MWBConstants.reconnectDelay * 1_000_000_000))
-            } catch {
-                return // Cancelled
-            }
-            guard !Task.isCancelled else { return }
-            await self.connect()
-        }
-    }
-
-    // MARK: Helpers
-
-    /// Pad data to AES block size (16 bytes) with zero bytes.
-    private func padToBlock(_ data: Data) -> Data {
-        let remainder = data.count % MWBConstants.ivLength
-        if remainder == 0 { return data }
-        return data + Data(count: MWBConstants.ivLength - remainder)
-    }
-
-    // MARK: Error Classification
-
-    /// Logs a detailed message for the given NWError.
-    private func classifyAndLogConnectionError(_ error: NWError) {
-        switch error {
-        case .posix(.ECONNREFUSED):
-            mwbError(MWBLog.network, "Connection refused (ECONNREFUSED) to \(self.host):\(self.port)")
-        case .posix(.ETIMEDOUT):
-            mwbError(MWBLog.network, "Connection timed out (ETIMEDOUT) to \(self.host):\(self.port)")
-        case .posix(.EHOSTUNREACH):
-            mwbError(MWBLog.network, "Host unreachable (EHOSTUNREACH): \(self.host)")
-        case .posix(.ENETUNREACH):
-            mwbError(MWBLog.network, "Network unreachable (ENETUNREACH)")
-        case .posix(let code):
-            mwbError(MWBLog.network, "Connection failed (POSIX \(code.rawValue)): \(error.localizedDescription)")
-        case .tls:
-            mwbError(MWBLog.network, "TLS error: \(error.localizedDescription)")
-        case .dns:
-            mwbError(MWBLog.network, "DNS error: \(error.localizedDescription)")
-        case .wifiAware:
-            mwbError(MWBLog.network, "WiFi Aware error: \(error.localizedDescription)")
-        @unknown default:
-            mwbError(MWBLog.network, "Unknown connection error: \(error.localizedDescription)")
-        }
-    }
-
-    /// Maps an NWError to a ConnectionFailureReason for UI display.
-    private func classifyNWError(_ error: NWError) -> ConnectionFailureReason {
-        switch error {
-        case .posix(.ECONNREFUSED):
-            return .connectionRefused
-        case .posix(.ETIMEDOUT):
-            return .timeout
-        case .posix(.EHOSTUNREACH), .posix(.ENETUNREACH):
-            return .hostUnreachable
-        case .posix(.ECANCELED):
-            return .cancelled
-        case .posix:
-            return .unknown(error.localizedDescription)
-        case .dns:
-            return .hostUnreachable
-        default:
-            return .unknown(error.localizedDescription)
-        }
-    }
-
-    // MARK: OS Sleep / Wake
-
-    // handleSleep and handleWake are now managed by AppCoordinator
-
-    // MARK: Configuration Updates
-
-    func updateHost(_ newHost: String) {
-        // Host is immutable per connection lifecycle; call disconnect + connect to change.
-    }
-}
-
-// MARK: - NWConnection Async Extensions
-
-extension NWConnection {
-    func send(content: Data) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            self.send(content: content, completion: .contentProcessed({ error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            }))
-        }
-    }
-
-    func receive(minimumIncompleteLength: Int, maximumLength: Int) async throws -> Data? {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data?, Error>) in
-            self.receive(minimumIncompleteLength: minimumIncompleteLength, maximumLength: maximumLength) { data, _, isComplete, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let data, !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else if isComplete {
-                    continuation.resume(returning: nil)
-                } else {
-                    continuation.resume(returning: data)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Network Errors
-
-enum NetworkError: Error, Sendable {
-    case connectionCancelled
-    case invalidNoise
-    case handshakeFailed(String)
 }
