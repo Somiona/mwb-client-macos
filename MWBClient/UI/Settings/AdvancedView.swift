@@ -53,6 +53,10 @@ struct AdvancedView: View {
             }
             Section("Network") {
                 Group {
+                    Toggle(isOn: $settings.options.useLegacyProtocol) {
+                        Text("Use legacy protocol")
+                        Text("PowerToys 0.101–0.102 only. Legacy connections lack authenticated encryption.")
+                    }
                     Toggle("Same subnet only", isOn: $settings.options.sameSubnet)
                     Toggle("Validate remote IP using DNS", isOn: $settings.options.reverseDNS)
                     TextField(

@@ -2,7 +2,9 @@
 
 Share a mouse, keyboard and clipboard with up to three other computers on your local network. This independent Swift app interoperates with [Mouse Without Borders in Microsoft PowerToys](https://learn.microsoft.com/en-us/windows/powertoys/mouse-without-borders). It is unaffiliated with Microsoft.
 
-The protocol target is [PowerToys v0.103.3551](https://github.com/microsoft/PowerToys/tree/v0.103.3551/src/modules/MouseWithoutBorders/App). Both connections use authenticated stream v1 with AES-256-GCM. If you used the old shared key field, enter the Windows security key once under **Connect to another computer**.
+The default protocol matches [PowerToys v0.103.3551](https://github.com/microsoft/PowerToys/tree/v0.103.3551/src/modules/MouseWithoutBorders/App) and uses authenticated encryption on both connections.
+
+For **PowerToys 0.101 or 0.102** only, disconnect, turn on **Advanced → Network → Use legacy protocol**, then host or join again. This setting applies to the entire group. Every peer must use the same protocol. Legacy mode lacks authenticated encryption. Leave it off when using current PowerToys. The app never falls back automatically.
 
 ## Pair computers
 
@@ -59,12 +61,13 @@ The Release app is at `build/Products/Release/MWBClient.app`. Use `make run` for
 
 To compile the executable with Swift Package Manager, run `swift build -c release`. The standalone Command Line Tools can build it with the macOS 26 SDK. If the default SDK requires a missing `SwiftUIMacros` plugin, select an installed 26.x SDK, for example `swift build -c release --sdk "$(xcrun --sdk macosx26.5 --show-sdk-path)"`. Use full Xcode for XCTest and the installable app bundle with its icon, permissions and version information.
 
-The optional interoperability suite requires the .NET 11 SDK. It compiles Microsoft's stream and packet code into a loopback peer. If the local reference lacks the authenticated stream, the script fetches the tagged source into a temporary directory.
+The optional interoperability suite requires the .NET 11 SDK. It compiles Microsoft's packet and encryption code into loopback peers for PowerToys v0.103.3551, v0.102.3290 and v0.101.2362.0. The script fetches missing references into a temporary directory.
 
 ```sh
 make interop
-# Or supply an existing PowerToys checkout
-make interop POWERTOYS_ROOT=/path/to/PowerToys
+# Or supply local checkouts of the three tags
+make interop POWERTOYS_ROOT=/path/to/v0.103.3551 \
+  POWERTOYS_102_ROOT=/path/to/v0.102.3290 POWERTOYS_101_ROOT=/path/to/v0.101.2362.0
 ```
 
 The [protocol guide](docs/protocol/00.%20overview.md) links to the reference sources. Tests use disposable keys, temporary files and a private pasteboard. They do not require LAN credentials.

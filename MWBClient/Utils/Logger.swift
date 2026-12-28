@@ -39,21 +39,16 @@ struct LogEntry: Identifiable, Sendable {
 final class InMemoryLogStore {
     static let shared = InMemoryLogStore()
 
-    private static let maxEntries = 500
-
-    private(set) var entries: [LogEntry] = []
+    private(set) var entries = RingBuffer<LogEntry>()
 
     private init() {}
 
     func append(_ entry: LogEntry) {
-        entries.append(entry)
-        if entries.count > Self.maxEntries {
-            entries.removeFirst(entries.count - Self.maxEntries)
-        }
+        entries.append(entry, keepingLast: 500)
     }
 
     func clear() {
-        entries.removeAll()
+        entries = RingBuffer()
     }
 }
 

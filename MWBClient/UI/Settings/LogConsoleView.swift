@@ -31,12 +31,8 @@ struct LogConsoleView: View {
             }
             .frame(minHeight: 200, maxHeight: 400)
             .font(.system(.caption, design: .monospaced))
-            .onChange(of: InMemoryLogStore.shared.entries.count) {
-                if let last = InMemoryLogStore.shared.entries.last {
-                    withAnimation {
-                        proxy.scrollTo(last.id, anchor: .bottom)
-                    }
-                }
+            .onChange(of: InMemoryLogStore.shared.entries.last?.id) { _, id in
+                if let id { withAnimation { proxy.scrollTo(id, anchor: .bottom) } }
             }
         }
     }

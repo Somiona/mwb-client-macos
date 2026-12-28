@@ -152,7 +152,7 @@ extension NetworkManager {
         case .machineSwitched where packet.des == local.id: requestPendingCopy()
         case .clipboardCapture where transfers.policy.images: request(from: peer.id, action: .capture)
         case .clipboardAsk where packet.des == local.id:
-            guard let action = ClipboardAction(rawValue: packet.dataUInt32(at: 0)),
+            guard let action = packet.postAction,
                 let route = link(to: peer.id), let offer = transfers.claim(action, for: peer.id)
             else { return }
             startTransfer(
@@ -177,9 +177,7 @@ extension NetworkManager {
                 request: OutgoingClipboardRequest(peer: route.peer, action: action, operation: .receive))
         } else {
             transfers.waiting[.init(peer: source, action: action)] = .now + .seconds(30)
-            var ask = local.announce(.clipboardAsk, to: source)
-            ask.setDataUInt32(action.rawValue, at: 0)
-            send(ask)
+            send(MWBPacket(clipboard: .clipboardAsk, from: local, to: source, action: action))
         }
     }
 
@@ -206,7 +204,7 @@ extension NetworkManager {
     private func transfer(_ socket: NWConnection, _ request: OutgoingClipboardRequest?, id: UUID) async throws {
         try Task.checkCancellation()
         let role: Role = request == nil ? .server : .client
-        let stream = try await AuthenticatedStream.open(socket, role: role, channel: .clipboard, key: config.key)
+        let stream = try await adapter.open(socket, role: role, channel: .clipboard, key: config.key)
         let deadline = socket.deadline(30)
         defer { deadline.cancel() }
         let info = try await ClipboardRequest.exchange(

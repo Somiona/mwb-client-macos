@@ -16,7 +16,10 @@ final class SharingTests: XCTestCase {
         mac.editTargetAddress(" OFFICE ")
         mac.target.securityKey = windowsKey
 
-        func share(_ mode: PairingMode, with peerKey: String, expectedLayout: Layout? = nil) async throws {
+        func share(
+            _ mode: PairingMode, with peerKey: String, using wireProtocol: WireProtocol = .authenticated,
+            expectedLayout: Layout? = nil
+        ) async throws {
             let port = try loopbackPort()
             var config = mac.prepare(mode)
             config.loopbackOnly = true
@@ -25,7 +28,7 @@ final class SharingTests: XCTestCase {
             let node = NetworkManager(config, layout: mac.options.layout)
             let other = NodeConfiguration(
                 local: Machine(id: .random(), name: "OFFICE"), key: peerKey,
-                seed: mode == .host ? "127.0.0.1" : "",
+                seed: mode == .host ? "127.0.0.1" : "", wireProtocol: wireProtocol,
                 port: port + 2, remotePort: port, loopbackOnly: true)
             let pc = NetworkManager(other, layout: Layout(["OFFICE"]))
             addTeardownBlock {
@@ -58,6 +61,10 @@ final class SharingTests: XCTestCase {
             expectedLayout: Layout(["Studio", "OFFICE", "Mac", "Lab"], oneRow: false, wrap: true))
         mac.editTargetAddress("127.0.0.1")
         mac.target.securityKey = windowsKey
+        mac.options.useLegacyProtocol = true
+        try await share(.join, with: windowsKey, using: .legacy)
+        try await share(.host, with: mac.hostKey, using: .legacy)
+        mac.options.useLegacyProtocol = false
         try await share(.join, with: windowsKey)
     }
 
@@ -165,7 +172,15 @@ final class SharingTests: XCTestCase {
     }
 
     func testLargeImageOverClipboardSocket() async throws {
-        try await withPair { host, guest in
+        try await copyLargeImage(using: .authenticated)
+    }
+
+    func testLegacyLargeImageOverClipboardSocket() async throws {
+        try await copyLargeImage(using: .legacy)
+    }
+
+    private func copyLargeImage(using wireProtocol: WireProtocol) async throws {
+        try await withPair(using: wireProtocol) { host, guest in
             let bytes = Data(repeating: 0x5a, count: 1024 * 1024 + 1)
             host.submit(.clipboard(.share(.image(bytes))))
             host.submit(.clipboard(.switched(guestID)))
@@ -177,7 +192,34 @@ final class SharingTests: XCTestCase {
     }
 
     func testSingleFileCopyInBothDirectionsAndEmptyFileDrop() async throws {
-        try await withPair { host, guest in
+        try await copyAndDropFiles(using: .authenticated)
+    }
+
+    func testLegacySingleFileCopyInBothDirectionsAndEmptyFileDrop() async throws {
+        try await copyAndDropFiles(using: .legacy)
+    }
+
+    @MainActor
+    func testClearingTransferHistoryKeepsTheRemainingFileAndItsProgress() {
+        let shelf = TransferShelf()
+        let upload = FileTransfer(id: UUID(), peer: "Office", direction: .outgoing, filename: "a.png", size: 100)
+        let download = FileTransfer(id: UUID(), peer: "Study", direction: .incoming, filename: "b.png", size: 300)
+        shelf.update(.started(upload))
+        shelf.update(.started(download))
+        shelf.update(.advanced(upload.id, bytes: 50, bytesPerSecond: 25))
+        shelf.update(.advanced(download.id, bytes: 30, bytesPerSecond: 15))
+        XCTAssertEqual(shelf.fraction, 0.2)
+        shelf.update(.sent(upload.id))
+        XCTAssertEqual(shelf.fraction, 0.1)
+        shelf.clearFinished()
+        XCTAssertEqual(shelf.items.map(\.name), ["b.png"])
+        shelf.interrupt()
+        XCTAssertNil(shelf.fraction)
+        XCTAssertEqual(shelf.items.map(\.state), [.cancelled])
+    }
+
+    private func copyAndDropFiles(using wireProtocol: WireProtocol) async throws {
+        try await withPair(using: wireProtocol) { host, guest in
             for (sender, receiver, target) in [(host, guest, guestID), (guest, host, hostID)] {
                 let source = folder.appendingPathComponent("image 文档.txt")
                 let bytes = Data(repeating: 83, count: 65539)
@@ -270,7 +312,15 @@ final class SharingTests: XCTestCase {
     }
 
     func testRefreshRestoresControlWithoutRestartingTheHost() async throws {
-        try await withPair { host, guest in
+        try await refresh(using: .authenticated)
+    }
+
+    func testLegacyReconnectRestoresControlWithoutRestartingTheHost() async throws {
+        try await refresh(using: .legacy)
+    }
+
+    private func refresh(using wireProtocol: WireProtocol) async throws {
+        try await withPair(using: wireProtocol) { host, guest in
             guest.submit(.refresh)
             try await host.waitForPeers(0)
             try await host.waitForPeers(1)
@@ -282,7 +332,26 @@ final class SharingTests: XCTestCase {
     }
 
     func testWrongKeyNeverBecomesAConnectedMachine() async throws {
-        let (host, guest) = try nodes(guestKey: "Wrong-key-123456")
+        for mode in [WireProtocol.authenticated, .legacy] {
+            try await verifyRefused(host: mode, guest: mode, guestKey: "Wrong-key-123456")
+        }
+    }
+
+    func testMismatchedProtocolsAreRefusedEvenWithTheSameKey() async throws {
+        try await verifyRefused(host: .authenticated, guest: .legacy)
+        try await verifyRefused(host: .legacy, guest: .authenticated)
+    }
+
+    private func verifyRefused(
+        host hostProtocol: WireProtocol, guest guestProtocol: WireProtocol, guestKey: String? = nil
+    )
+        async throws
+    {
+        let (host, guest) = try nodes(hostProtocol: hostProtocol, guestProtocol: guestProtocol, guestKey: guestKey)
+        addTeardownBlock {
+            await guest.stop()
+            await host.stop()
+        }
         try await host.start()
         try await host.waitForListener()
         try await guest.start()
@@ -293,12 +362,30 @@ final class SharingTests: XCTestCase {
             default: nil
             }
         }
-        await guest.stop()
-        await host.stop()
-        XCTAssertFalse(accepted)
+        XCTAssertFalse(accepted, "Host \(hostProtocol), guest \(guestProtocol)")
     }
 
-    func testSingleTargetThenAllFourMachines() async throws {
+    func testRepeatedTypingDeliversEachPressAndReleaseInOrder() async throws {
+        try await withPair { host, guest in
+            for round in 0..<4 {
+                let keys = (0..<192).map { KeyboardData(vkCode: UInt16(0x41 + (round + $0) % 26)) }
+                for key in keys {
+                    host.submit(.send(key.packet(to: guestID)))
+                    host.submit(.send(key.release.packet(to: guestID)))
+                }
+                for key in keys {
+                    let press = try await guest.input(.keyboard)
+                    let release = try await guest.input(.keyboard)
+                    XCTAssertEqual(KeyboardData(from: press).vkCode, key.vkCode)
+                    XCTAssertFalse(KeyboardData(from: press).isKeyUp)
+                    XCTAssertEqual(KeyboardData(from: release).vkCode, key.vkCode)
+                    XCTAssertTrue(KeyboardData(from: release).isKeyUp)
+                }
+            }
+        }
+    }
+
+    func testSingleTargetThenBroadcastKeyboardAndClipboardToAllFourMachines() async throws {
         let key = MWBCrypto.generateKey()
         let machines = ["Mac", "Office", "Study", "Laptop"].map { Machine(id: .random(), name: $0) }
         let port = try loopbackPort(computers: machines.count)
@@ -318,6 +405,8 @@ final class SharingTests: XCTestCase {
         }
         host.submit(.send(KeyboardData(vkCode: 0x41).packet(to: machines[2].id)))
         host.submit(.send(KeyboardData(vkCode: 0x42).packet(to: .all)))
+        let image = Data((0..<65_541).map { UInt8(truncatingIfNeeded: $0) }).dropFirst(4)
+        host.submit(.clipboard(.share(.image(image))))
         for i in 1...3 {
             if i == 2 {
                 let targeted = try await nodes[i].input(.keyboard)
@@ -325,6 +414,10 @@ final class SharingTests: XCTestCase {
             }
             let broadcast = try await nodes[i].input(.keyboard)
             XCTAssertEqual(KeyboardData(from: broadcast).vkCode, 0x42)
+            guard case .image(let copy) = try await nodes[i].clipboard(.paste) else {
+                return XCTFail("Expected an image on \(machines[i].name)")
+            }
+            XCTAssertEqual(copy.prefix(image.count), image)
         }
     }
 
@@ -397,13 +490,16 @@ final class SharingTests: XCTestCase {
     private let hostID = MachineID(rawValue: 30567)
     private let guestID = MachineID(rawValue: 84401)
 
-    private func nodes(guestKey: String? = nil) throws -> (NetworkManager, NetworkManager) {
+    private func nodes(
+        hostProtocol: WireProtocol = .authenticated, guestProtocol: WireProtocol? = nil, guestKey: String? = nil
+    ) throws -> (NetworkManager, NetworkManager) {
         let base = try loopbackPort()
         let key = MWBCrypto.generateKey()
         func node(_ machine: Machine, host: Bool) -> NetworkManager {
             let config = NodeConfiguration(
                 local: machine, key: host ? key : guestKey ?? key,
                 generated: host, seed: host ? "" : "127.0.0.1",
+                wireProtocol: host ? hostProtocol : guestProtocol ?? hostProtocol,
                 port: host ? base : base + 2, remotePort: host ? base + 2 : base,
                 loopbackOnly: true, inbox: host ? hostInbox : guestInbox)
             return NetworkManager(config, layout: Layout([machine.name]))
@@ -414,8 +510,11 @@ final class SharingTests: XCTestCase {
         )
     }
 
-    private func withPair(_ run: (NetworkManager, NetworkManager) async throws -> Void) async throws {
-        let (host, guest) = try nodes()
+    private func withPair(
+        using wireProtocol: WireProtocol = .authenticated,
+        _ run: (NetworkManager, NetworkManager) async throws -> Void
+    ) async throws {
+        let (host, guest) = try nodes(hostProtocol: wireProtocol)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { [folder] in
             await guest.stop()

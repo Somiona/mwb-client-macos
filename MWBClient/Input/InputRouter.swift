@@ -77,7 +77,8 @@ struct InputRouter: Sendable {
     init(options: Preferences, desktop: Desktop, submit: @escaping @Sendable (NodeCommand) -> Void) {
         self.options = options
         self.submit = submit
-        route = EdgeDetector(local: options.local, layout: options.layout, desktop: desktop)
+        let layout = ResolvedLayout(options.layout, online: [options.local])
+        route = EdgeDetector(local: options.local, layout: layout, desktop: desktop)
     }
 
     mutating func takeActions() -> [InputAction] {
@@ -86,13 +87,13 @@ struct InputRouter: Sendable {
     }
 
     mutating func update(_ peers: [Machine], layout: Layout) {
-        route.peers = peers
-        route.layout = layout
-        if route.remote && !peers.contains(where: { $0.id == route.destination }) { restore() }
-        if case .inspecting(let target, _, _, _) = press, !peers.contains(where: { $0.id == target }) {
+        route.layout = ResolvedLayout(layout, online: peers + [route.local])
+        let online = route.layout.slots
+        if route.remote && !online.contains(route.destination) { restore() }
+        if case .inspecting(let target, _, _, _) = press, !online.contains(target) {
             cancelDrag()
         }
-        if case .remote(let source, _) = press, !peers.contains(where: { $0.id == source }) { cancelDrag() }
+        if case .remote(let source, _) = press, !online.contains(source) { cancelDrag() }
     }
 
     mutating func configure(_ new: Preferences) {
@@ -195,7 +196,7 @@ struct InputRouter: Sendable {
     ) {
         let previous = route.destination
         guard previous != target,
-            target == local || target == .all || route.peers.contains(where: { $0.id == target })
+            target == local || target == .all || route.layout.slots.contains(target)
         else { return }
         for (code, held) in heldKeys {
             guard case .forwarded(let key) = held else { continue }
@@ -319,12 +320,7 @@ struct InputRouter: Sendable {
         let keys = options.shortcuts
         let index = Int(key.vkCode) - (keys.functionKeys ? 0x70 : 0x31)
         if (0..<4).contains(index) {
-            let name = route.layout.slots[index]
-            if let target = (route.peers + [route.local]).first(where: {
-                $0.name.caseInsensitiveCompare(name) == .orderedSame
-            }) {
-                switchTo(target.id, now: now)
-            }
+            if let target = route.layout.slots[index] { switchTo(target, now: now) }
             return true
         }
         if key.vkCode == 0x1B {

@@ -7,7 +7,7 @@ enum WireError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .version: "Incompatible MWB version. Update PowerToys on the other computer."
+        case .version: "MWB protocol mismatch. Check the PowerToys version and the legacy protocol setting."
         case .key: "Authentication failed. Check the pairing key."
         case .channel: "Unexpected MWB channel or role."
         case .identity: "Missing or conflicting machine identity."
@@ -35,52 +35,72 @@ enum MWBCrypto {
 
     // PowerToys Encryption.Get24BitHash is still used for the inner message header.
     static func magic(_ key: String) -> UInt32 {
-        var input = Data(key.utf16.prefix(32).map { UInt8(truncatingIfNeeded: $0) })
-        input.append(Data(count: 32 - input.count))
-        var hash = SHA512.hash(data: input)
+        var input = SIMD32<UInt8>.zero
+        for (i, unit) in key.utf16.prefix(32).enumerated() { input[i] = UInt8(truncatingIfNeeded: unit) }
+        var hash = withUnsafeBytes(of: input) { SHA512.hash(data: $0) }
         for _ in 0..<50_000 {
             hash = hash.withUnsafeBytes { SHA512.hash(data: $0) }
         }
-        let b = Array(hash)
-        return (UInt32(b[0]) << 23) + (UInt32(b[1]) << 16) + (UInt32(b[63]) << 8) + UInt32(b[2])
+        return hash.withUnsafeBytes { b in
+            (UInt32(b[0]) << 23) + (UInt32(b[1]) << 16) + (UInt32(b[63]) << 8) + UInt32(b[2])
+        }
     }
 
     static func keys(_ password: String, transcript: Data) throws -> (client: SymmetricKey, server: SymmetricKey) {
-        var keys = [UInt8](repeating: 0, count: 64)
-        defer { _ = keys.withUnsafeMutableBytes { memset_s($0.baseAddress!, 64, 0, 64) } }
-        let result = transcript.withUnsafeBytes { salt in
-            CCKeyDerivationPBKDF(
-                CCPBKDFAlgorithm(kCCPBKDF2), password, password.utf8.count,
-                salt.bindMemory(to: UInt8.self).baseAddress, salt.count,
-                CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), 100_000, &keys, 64)
+        try withKeyMaterial(password, salt: transcript, count: 64) { keys in
+            (SymmetricKey(data: keys.prefix(32)), SymmetricKey(data: keys.suffix(32)))
         }
-        guard result == kCCSuccess else { throw WireError.key }
-        return (SymmetricKey(data: keys.prefix(32)), SymmetricKey(data: keys.suffix(32)))
+    }
+
+    static func withKeyMaterial<T>(
+        _ password: String, salt: Data, count: Int, use: (UnsafeRawBufferPointer) throws -> T
+    ) throws -> T {
+        try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: count) { keys in
+            defer { memset_s(keys.baseAddress!, count, 0, count) }
+            let result = salt.withUnsafeBytes { bytes in
+                CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2), password, password.utf8.count,
+                    bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), 100_000, keys.baseAddress, count)
+            }
+            guard result == kCCSuccess else { throw WireError.key }
+            return try use(UnsafeRawBufferPointer(keys))
+        }
     }
 }
 
 struct RecordCipher {
-    let key: SymmetricKey
+    static let headerSize = MemoryLayout<UInt16>.size
+    static let tagSize = 16
+    static let overhead = headerSize + tagSize
+
+    private let key: SymmetricKey
     private var sequence: UInt32 = 0
 
     init(_ key: SymmetricKey) { self.key = key }
 
     private mutating func nonce() throws -> AES.GCM.Nonce {
         guard sequence < .max else { throw WireError.closed }
-        var bytes = Data(count: 8)
-        withUnsafeBytes(of: sequence.bigEndian) { bytes.append(contentsOf: $0) }
+        var bytes = Data(count: 12)
+        bytes.withUnsafeMutableBytes { $0.storeBytes(of: sequence.bigEndian, toByteOffset: 8, as: UInt32.self) }
         sequence += 1
         return try AES.GCM.Nonce(data: bytes)
     }
 
-    mutating func seal(_ data: Data) throws -> Data {
-        let header = withUnsafeBytes(of: UInt16(data.count).bigEndian) { Data($0) }
-        let box = try AES.GCM.seal(data, using: key, nonce: nonce(), authenticating: header)
-        return header + box.ciphertext + box.tag
+    mutating func seal(_ data: some DataProtocol) throws -> Data {
+        try withUnsafeBytes(of: UInt16(data.count).bigEndian) { header in
+            let box = try AES.GCM.seal(data, using: key, nonce: nonce(), authenticating: header)
+            var record = Data(capacity: data.count + Self.overhead)
+            record.append(contentsOf: header)
+            record.append(box.ciphertext)
+            record.append(box.tag)
+            return record
+        }
     }
 
-    mutating func open(_ data: Data, header: Data) throws -> Data {
-        let box = try AES.GCM.SealedBox(nonce: nonce(), ciphertext: data.dropLast(16), tag: data.suffix(16))
+    mutating func open(_ record: Data, header: Data) throws -> Data {
+        let box = try AES.GCM.SealedBox(
+            nonce: nonce(), ciphertext: record.dropLast(Self.tagSize), tag: record.suffix(Self.tagSize))
         return try AES.GCM.open(box, using: key, authenticating: header)
     }
 }

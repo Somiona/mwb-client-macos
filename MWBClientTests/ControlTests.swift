@@ -9,26 +9,28 @@ final class ControlTests: XCTestCase {
 
     func testCrossingSkipsOfflineSlotsAndWrapsOnlyWhenRequested() {
         var layout = Layout(["MAC", "B", "", "C"])
-        XCTAssertEqual(layout.neighbor(of: a.name, toward: .right, online: [a, c]), c)
-        XCTAssertNil(layout.neighbor(of: a.name, toward: .left, online: [a, b, c]))
+        let partial = ResolvedLayout(layout, online: [a, c])
+        XCTAssertEqual(partial.neighbor(of: a.id, toward: .right), c.id)
+        XCTAssertNil(partial.neighbor(of: a.id, toward: .left))
         layout.wrap = true
-        XCTAssertEqual(layout.neighbor(of: a.name, toward: .left, online: [a, b, c]), c)
-        XCTAssertEqual(layout.neighbor(of: c.name, toward: .right, online: [a, b, c]), a)
+        let wrapped = ResolvedLayout(layout, online: [a, b, c])
+        XCTAssertEqual(wrapped.neighbor(of: a.id, toward: .left), c.id)
+        XCTAssertEqual(wrapped.neighbor(of: c.id, toward: .right), a.id)
     }
 
     func testTwoRowsUseIndependentNeighborsAndDoNotJumpDiagonally() {
-        let layout = Layout(["Mac", "B", "C", ""], oneRow: false, wrap: true)
-        XCTAssertEqual(layout.neighbor(of: "Mac", toward: .top, online: [a, b, c]), c)
-        XCTAssertEqual(layout.neighbor(of: "Mac", toward: .right, online: [a, b, c]), b)
-        XCTAssertNil(layout.neighbor(of: "B", toward: .bottom, online: [a, b, c]))
+        let layout = ResolvedLayout(Layout(["Mac", "B", "C", ""], oneRow: false, wrap: true), online: [a, b, c])
+        XCTAssertEqual(layout.neighbor(of: a.id, toward: .top), c.id)
+        XCTAssertEqual(layout.neighbor(of: a.id, toward: .right), b.id)
+        XCTAssertNil(layout.neighbor(of: b.id, toward: .bottom))
     }
 
     func testMonitorSeamKeepsControlLocalAndOutsideEdgePreservesHeight() throws {
         let desktop = Desktop(displays: [
             CGRect(x: -1440, y: 0, width: 1440, height: 1080), CGRect(x: 0, y: 0, width: 1920, height: 1080),
         ])
-        var routing = EdgeDetector(local: a, layout: Layout(["B", "Mac"]), desktop: desktop)
-        routing.peers = [b]
+        let layout = ResolvedLayout(Layout(["B", "Mac"]), online: [a, b])
+        let routing = EdgeDetector(local: a, layout: layout, desktop: desktop)
         XCTAssertNil(routing.crossing(at: CGPoint(x: 0, y: 300), blockCorners: false))
         let landing = try XCTUnwrap(routing.crossing(at: CGPoint(x: -1440, y: 300), blockCorners: false))
         XCTAssertEqual(landing.id, b.id)

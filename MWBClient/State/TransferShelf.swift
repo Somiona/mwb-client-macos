@@ -23,27 +23,30 @@ struct TransferItem: Identifiable {
 
     var isActive: Bool { state == .transferring }
     var fraction: Double { file.size == 0 ? 0 : Double(bytes) / Double(file.size) }
-
 }
 
 @MainActor @Observable
 final class TransferShelf {
+    // The panel shows running transfers first, followed by the most recent results.
     private(set) var items: [TransferItem] = []
 
-    var active: [TransferItem] { items.filter(\.isActive) }
-    var finished: [TransferItem] { items.filter { !$0.isActive } }
+    var active: ArraySlice<TransferItem> { items.prefix(while: \.isActive) }
+    var finished: ArraySlice<TransferItem> { items[active.endIndex...] }
     var fraction: Double? {
         let working = active
         guard !working.isEmpty else { return nil }
-        let total = working.reduce(0.0) { $0 + Double($1.file.size) }
-        return total == 0 ? 0 : working.reduce(0.0) { $0 + Double($1.bytes) } / total
+        let totals = working.reduce(into: (bytes: 0.0, size: 0.0)) { result, item in
+            result.bytes += Double(item.bytes)
+            result.size += Double(item.file.size)
+        }
+        return totals.size == 0 ? 0 : totals.bytes / totals.size
     }
 
     func update(_ event: TransferEvent) {
         switch event {
         case .started(let file): items.insert(TransferItem(file: file), at: 0)
         case .advanced(let id, let bytes, let speed):
-            if let i = items.firstIndex(where: { $0.id == id }) {
+            if let i = active.firstIndex(where: { $0.id == id }) {
                 items[i].bytes = bytes
                 items[i].speed = speed
             }
@@ -55,11 +58,11 @@ final class TransferShelf {
     }
 
     private func finish(_ id: UUID, _ state: TransferItem.State) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = active.firstIndex(where: { $0.id == id }) else { return }
         var item = items.remove(at: index)
         item.state = state
-        items.insert(item, at: 0)
-        items = active + finished.prefix(30)
+        items.insert(item, at: active.endIndex)
+        if finished.count > 30 { items.removeLast() }
     }
 
     func interrupt() {
@@ -68,5 +71,5 @@ final class TransferShelf {
 
     func remove(_ id: UUID) { items.removeAll { $0.id == id && !$0.isActive } }
 
-    func clearFinished() { items = active }
+    func clearFinished() { items.removeSubrange(finished.indices) }
 }

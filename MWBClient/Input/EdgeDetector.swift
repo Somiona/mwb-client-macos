@@ -18,19 +18,27 @@ extension Edge {
         case .bottom: delta.y > 0
         }
     }
+
+    fileprivate func landingDistance(to point: CGPoint) -> CGFloat {
+        switch self {
+        case .left: 65535 - point.x
+        case .right: point.x
+        case .top: 65535 - point.y
+        case .bottom: point.y
+        }
+    }
 }
 
 struct EdgeDetector: Sendable {
     var desktop: Desktop
     let local: Machine
-    var layout: Layout
-    var peers: [Machine] = []
+    var layout: ResolvedLayout
     private(set) var destination: MachineID
     private(set) var location = CGPoint.center
     private var nextJump = ContinuousClock.Instant.now
     private var entryEdge: Edge?
 
-    init(local: Machine, layout: Layout, desktop: Desktop) {
+    init(local: Machine, layout: ResolvedLayout, desktop: Desktop) {
         self.local = local
         self.layout = layout
         self.desktop = desktop
@@ -78,13 +86,10 @@ struct EdgeDetector: Sendable {
             ? desktop.virtualEdge(at: location, blockCorners: blockCorners)
             : desktop.edge(at: point, blockCorners: blockCorners)
         guard let edge = boundary else { return nil }
-        let machines = peers + [local]
         let current = controlled ? local.id : destination
-        guard let source = machines.first(where: { $0.id == current }),
-            let target = layout.neighbor(of: source.name, toward: edge, online: machines)
-        else { return nil }
+        guard let target = layout.neighbor(of: current, toward: edge) else { return nil }
         let position = virtual ? location : desktop.normalized(point)
-        return (target.id, desktop.landing(from: edge, at: position, virtual: virtual), edge)
+        return (target, desktop.landing(from: edge, at: position, virtual: virtual), edge)
     }
 
     // NextMachine carries a landing point without an explicit direction.
@@ -95,13 +100,9 @@ struct EdgeDetector: Sendable {
         guard destination == peer.id, now >= nextJump else { return nil }
         let target = MachineID(rawValue: UInt32(bitPattern: data.wheelDelta))
         let point = data.location.clamped
-        let machines = peers + [local]
-        let candidates: [(Edge, CGFloat)] = [
-            (.left, 65535 - point.x), (.right, point.x), (.top, 65535 - point.y), (.bottom, point.y),
-        ]
-        let edge = candidates.filter {
-            layout.neighbor(of: peer.name, toward: $0.0, online: machines)?.id == target
-        }.min { $0.1 < $1.1 }?.0
+        let edge = Edge.allCases.lazy
+            .filter { layout.neighbor(of: peer.id, toward: $0) == target }
+            .min { $0.landingDistance(to: point) < $1.landingDistance(to: point) }
         if let entryEdge, edge == entryEdge { return nil }
         return (target, point, edge)
     }

@@ -18,8 +18,7 @@ enum WMMouseMessage: UInt32 {
 extension MWBPacket {
     func coalescedMotion(with next: MWBPacket) -> MWBPacket? {
         guard packageType == .mouse, next.packageType == .mouse, src == next.src, des == next.des,
-            dataUInt32(at: 12) == WMMouseMessage.mouseMove.rawValue,
-            next.dataUInt32(at: 12) == WMMouseMessage.mouseMove.rawValue
+            fields.w == WMMouseMessage.mouseMove.rawValue, next.fields.w == WMMouseMessage.mouseMove.rawValue
         else { return nil }
         switch (MouseData(from: self).relativeDelta, MouseData(from: next).relativeDelta) {
         case (nil, nil): return next
@@ -34,7 +33,7 @@ extension MWBPacket {
     }
 }
 
-struct MouseData {
+struct MouseData: Sendable {
     var x: Int32
     var y: Int32
     var wheelDelta: Int32
@@ -52,17 +51,15 @@ struct MouseData {
     }
 
     init(from packet: MWBPacket) {
-        self.x = Int32(bitPattern: packet.dataUInt32(at: 0))
-        self.y = Int32(bitPattern: packet.dataUInt32(at: 4))
-        self.wheelDelta = Int32(bitPattern: packet.dataUInt32(at: 8))
-        self.dwFlags = packet.dataUInt32(at: 12)
+        x = Int32(bitPattern: packet.fields.x)
+        y = Int32(bitPattern: packet.fields.y)
+        wheelDelta = Int32(bitPattern: packet.fields.z)
+        dwFlags = packet.fields.w
     }
 
     func write(to packet: inout MWBPacket) {
-        packet.setDataUInt32(UInt32(bitPattern: x), at: 0)
-        packet.setDataUInt32(UInt32(bitPattern: y), at: 4)
-        packet.setDataUInt32(UInt32(bitPattern: wheelDelta), at: 8)
-        packet.setDataUInt32(dwFlags, at: 12)
+        packet.fields = SIMD4(
+            UInt32(bitPattern: x), UInt32(bitPattern: y), UInt32(bitPattern: wheelDelta), dwFlags)
     }
 }
 

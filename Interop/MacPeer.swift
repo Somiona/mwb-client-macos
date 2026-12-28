@@ -3,9 +3,10 @@ import Foundation
 @main struct Interop {
     static func main() async throws {
         let port = UInt16(CommandLine.arguments[1])!
+        let version = WireProtocol(rawValue: CommandLine.arguments[2])!
         let config = NodeConfiguration(
             local: Machine(id: .random(), name: "MAC"), key: readLine()!,
-            seed: "127.0.0.1", port: port + 2, remotePort: port, loopbackOnly: true,
+            seed: "127.0.0.1", wireProtocol: version, port: port + 2, remotePort: port, loopbackOnly: true,
             inbox: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(
                 "receive"))
         let node = NetworkManager(config, layout: Layout(["MAC"]))
@@ -29,6 +30,12 @@ import Foundation
             case .packet(_, let packet) where packet.packageType == .keyboard:
                 guard KeyboardData(from: packet).vkCode == 0x42 else { throw WireError.invalidMessage }
                 receivedB = true
+            case .clipboard(.image(let bytes), .paste):
+                let length = 1024 * 1024
+                guard bytes.count >= length, bytes.dropFirst(length).allSatisfy({ $0 == 0 }) else {
+                    throw WireError.invalidTransfer
+                }
+                node.submit(.clipboard(.share(.image(bytes.prefix(length)))))
             case .clipboard(.text(let payload), _):
                 let text = try ClipboardText(compressed: payload)
                 guard receivedB, let peer, text.plain == String(repeating: "你好🌏", count: 25000) else {

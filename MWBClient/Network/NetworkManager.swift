@@ -8,6 +8,7 @@ struct NodeConfiguration: Sendable {
     var seed = ""
     var policy = NetworkPolicy()
     var clipboard = ClipboardPolicy()
+    var wireProtocol = WireProtocol.authenticated
     var port = MWBConstants.clipboardPort
     var remotePort = MWBConstants.clipboardPort
     var loopbackOnly = false
@@ -50,6 +51,7 @@ actor NetworkManager {
     nonisolated let events = MessageQueue<NodeEvent>()
     private nonisolated let commands = MessageQueue<NodeCommand>()
     let config: NodeConfiguration
+    let adapter: any MWBStream.Type
     var local: Machine { config.local }
     private var layout: Layout
     private var magic: UInt32 = 0
@@ -72,6 +74,7 @@ actor NetworkManager {
 
     init(_ config: NodeConfiguration, layout: Layout) {
         self.config = config
+        adapter = config.wireProtocol.adapter
         self.layout = layout
         generated = config.generated
         transfers.policy = config.clipboard
@@ -224,7 +227,7 @@ actor NetworkManager {
                 retire(id)
             }
             do {
-                let stream = try await AuthenticatedStream.open(
+                let stream = try await adapter.open(
                     socket, role: role, channel: .messages, key: config.key)
                 let peer = try await stream.identify(local, magic: magic)
                 let address = try await config.policy.validate(socket, name: peer.name)
@@ -248,7 +251,7 @@ actor NetworkManager {
         }
     }
 
-    private func register(_ stream: AuthenticatedStream, peer: Machine, address: String, role: Role) throws {
+    private func register(_ stream: some MWBStream, peer: Machine, address: String, role: Role) throws {
         guard peer.id != local.id, peer.name.caseInsensitiveCompare(local.name) != .orderedSame,
             !removed.contains(peer.name.lowercased())
         else { throw WireError.identity }
@@ -335,12 +338,12 @@ actor NetworkManager {
         maintainConnections()
     }
 
-    private func receive(_ stream: AuthenticatedStream, from peer: Machine) async throws {
+    private func receive(_ stream: some MWBStream, from peer: Machine) async throws {
         var matrix = MatrixReceiver()
         while running {
             let (packet, content) = try await stream.readEvent(for: local.id, magic: magic)
-            guard running, let type = packet.packageType else { break }
-            guard type != .handshake && type != .handshakeAck else { throw WireError.invalidMessage }
+            guard running else { break }
+            let type = packet.packageType
             // A switch may arrive before ClipboardDataEnd. Retire the prior
             // offer as soon as the first fragment arrives, as PowerToys does.
             if type == .clipboardText || type == .clipboardImage {
@@ -379,9 +382,8 @@ actor NetworkManager {
     }
 
     func inline(_ type: PackageType, bytes: Data) {
-        let first = serial &+ 1
-        serial &+= UInt32((bytes.count + 47) / 48 + 1)
-        let message = MessageWrite.clipboard(type, bytes, sender: local.id, firstID: first)
-        for link in routes.values { link.enqueue(message) }
+        let copy = InlineCopy(type: type, bytes: bytes, sender: local.id, firstID: serial &+ 1)
+        serial = copy.end.id
+        for link in routes.values { link.enqueue(.clipboard(copy)) }
     }
 }

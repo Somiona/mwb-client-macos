@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using MouseWithoutBorders.Core;
 
@@ -13,7 +14,7 @@ messages.Start();
 clipboard.Start();
 Encryption.MyKey = Encryption.CreateRandomKey();
 uint magic = Encryption.Get24BitHash(Encryption.MyKey);
-using var client = Process.Start(new ProcessStartInfo(args[0], port.ToString()) {
+using var client = Process.Start(new ProcessStartInfo(args[0], $"{port} {ReferenceChannel.Mode}") {
     UseShellExecute = false, RedirectStandardInput = true
 });
 client.StandardInput.WriteLine(Encryption.MyKey);
@@ -22,20 +23,26 @@ using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
 using var kill = timeout.Token.Register(() => { if (!client.HasExited) client.Kill(); });
 using var socket = await messages.AcceptSocketAsync(timeout.Token);
 socket.ReceiveTimeout = 10000;
-using var outbound = AuthenticatedStream.Open(socket, false, false);
+using var outbound = new ReferenceChannel(socket, false, false);
 var channel = outbound;
 
 const ID server = (ID)52301;
 int serial = -1000;
-void Send(DATA packet, int? id = null)
+byte[] Frame(DATA packet, int? id = null)
 {
     packet.Id = id ?? ++serial;
-    packet.Src = server;
+    if (packet.Src == ID.NONE) packet.Src = server;
     var data = packet.Bytes;
     data[2] = (byte)(magic >> 16);
     data[3] = (byte)(magic >> 24);
     data[1] = (byte)data[2..32].Sum(b => b);
-    // A DATA frame may straddle authenticated records.
+    return data;
+}
+
+void Send(DATA packet, int? id = null)
+{
+    var data = Frame(packet, id);
+    // A DATA frame may straddle transport boundaries.
     channel.Write(data.AsSpan(0, 13));
     channel.Write(data.AsSpan(13));
 }
@@ -43,20 +50,19 @@ void Send(DATA packet, int? id = null)
 DATA Read()
 {
     var data = new byte[64];
-    channel.ReadExactly(data, 0, 32);
+    channel.ReadExactly(data.AsSpan(0, 32));
     if (data[1] != (byte)data[2..32].Sum(b => b) ||
         data[2] != (byte)(magic >> 16) || data[3] != (byte)(magic >> 24))
         throw new InvalidDataException("Invalid checksum or magic");
     data[1] = data[2] = data[3] = 0;
-    if (new DATA(data).IsBigPackage) channel.ReadExactly(data, 32, 32);
+    if (new DATA(data).IsBigPackage) channel.ReadExactly(data.AsSpan(32, 32));
     return new DATA(data);
 }
 
-Send(new DATA { Type = PackageType.Handshake, MachineName = "WINDOWS" });
-var mac = Read();
-if (mac.Type != PackageType.Handshake || mac.MachineName != "MAC" || mac.Src is ID.NONE or ID.ALL)
+var mac = channel.Identify(Send, Read);
+if (mac.MachineName != "MAC" || mac.Src is ID.NONE or ID.ALL)
     throw new InvalidDataException("No Mac identification");
-Console.WriteLine("PASS  PowerToys authenticated identification");
+Console.WriteLine($"PASS  PowerToys {ReferenceChannel.Mode} identification");
 
 Send(new DATA { Type = PackageType.Keyboard, Des = (ID)456, Kd = new KEYBDDATA { wVk = 0x41 } });
 Send(new DATA { Type = PackageType.Keyboard, Des = mac.Src, Kd = new KEYBDDATA { wVk = 0x42 } });
@@ -88,23 +94,22 @@ async Task SendFile(bool complete)
 {
     using var transfer = await clipboard.AcceptSocketAsync(timeout.Token);
     transfer.ReceiveTimeout = 10000;
-    using var bulk = AuthenticatedStream.Open(transfer, false, true);
+    using var bulk = new ReferenceChannel(transfer, false, true);
     bulk.Write(new DATA { Type = PackageType.Clipboard, Src = server, MachineName = "WINDOWS" }.Bytes);
     var identification = new byte[64];
     bulk.ReadExactly(identification);
     var request = new DATA(identification);
     if (request.Type != PackageType.Clipboard || request.Src != mac.Src || request.MachineName != mac.MachineName)
         throw new InvalidDataException("Unexpected clipboard identity");
-    if (bulk.ReadByte() != -1) throw new InvalidDataException("Missing request end marker");
+    bulk.ExpectRequestEnd();
     var payload = Enumerable.Range(0, 1048577).Select(i => (byte)i).ToArray();
     var header = new byte[1024];
     Encoding.Unicode.GetBytes($"{payload.Length}*C:\\files\\image-中文.bin").CopyTo(header, 0);
     bulk.Write(header);
-    bulk.Write(payload);
-    if (complete) bulk.CompleteWriting();
+    bulk.SendFile(payload, complete);
 }
 
-// A TCP close after the final data byte is still an incomplete file.
+// Truncated payload on legacy, missing authenticated end on current PowerToys.
 await SendFile(false);
 var retry = Read();
 if (retry.Type != PackageType.Keyboard || retry.Kd.wVk != 0x43)
@@ -121,7 +126,7 @@ if (destination.Type != PackageType.ClipboardDragDropOperation || destination.De
     throw new InvalidDataException("Unexpected drop target");
 if (Read().Type != PackageType.Clipboard)
     throw new InvalidDataException("Missing clipboard offer");
-Console.WriteLine("PASS  Clipboard identity, streamed file, authenticated end and exact contents");
+Console.WriteLine("PASS  Clipboard identity, streamed file and exact contents");
 
 // Ask for a push before opening the reverse control socket. Hold the clipboard
 // handshake until a second copy is announced, with no sleeps or timing guesses.
@@ -133,15 +138,14 @@ callback.ReceiveTimeout = 10000;
 using var reverse = new TcpClient();
 await reverse.ConnectAsync(IPAddress.Loopback, port + 3, timeout.Token);
 reverse.ReceiveTimeout = 10000;
-using var inbound = AuthenticatedStream.Open(reverse.Client, true, false);
+using var inbound = new ReferenceChannel(reverse.Client, true, false);
 channel = inbound;
-Send(new DATA { Type = PackageType.Handshake, MachineName = "WINDOWS" });
-var host = Read();
-if (host.Type != PackageType.Handshake || host.Src != mac.Src || host.MachineName != mac.MachineName)
+var host = channel.Identify(Send, Read);
+if (host.Src != mac.Src || host.MachineName != mac.MachineName)
     throw new InvalidDataException("Mac host identity changed");
 Console.WriteLine("PASS  Windows initiated a connection to the Mac host");
 
-void ReceiveFile(AuthenticatedStream stream, PackageType expectedType, ClipboardPostAction action)
+void ReceiveFile(ReferenceChannel stream, PackageType expectedType, ClipboardPostAction action)
 {
     stream.Write(new DATA {
         Type = PackageType.Clipboard, Src = server, MachineName = "WINDOWS", PostAction = action
@@ -151,7 +155,7 @@ void ReceiveFile(AuthenticatedStream stream, PackageType expectedType, Clipboard
     var sender = new DATA(response);
     if (sender.Type != expectedType || sender.Src != mac.Src || sender.MachineName != mac.MachineName)
         throw new InvalidDataException("Unexpected source of the file");
-    stream.CompleteWriting();
+    stream.EndRequest();
     var metadata = new byte[1024];
     stream.ReadExactly(metadata);
     var fields = Encoding.Unicode.GetString(metadata).TrimEnd('\0').Split('*');
@@ -159,14 +163,14 @@ void ReceiveFile(AuthenticatedStream stream, PackageType expectedType, Clipboard
         throw new InvalidDataException($"Wrong file for {expectedType}: {fields[0]} bytes, {fields[1]}");
     var received = new byte[1048577];
     stream.ReadExactly(received);
-    if (received.Where((b, i) => b != (byte)i).Any() || stream.ReadByte() != -1)
-        throw new InvalidDataException("Incorrect file data or missing end marker");
+    if (received.Where((b, i) => b != (byte)i).Any()) throw new InvalidDataException("Incorrect file data");
+    stream.ExpectFileEnd(received.Length);
 }
 
 using var pull = new TcpClient();
 await pull.ConnectAsync(IPAddress.Loopback, port + 2, timeout.Token);
 pull.ReceiveTimeout = 10000;
-using var incoming = AuthenticatedStream.Open(pull.Client, true, true);
+using var incoming = new ReferenceChannel(pull.Client, true, true);
 ReceiveFile(incoming, PackageType.Clipboard, ClipboardPostAction.Desktop);
 Console.WriteLine("PASS  Windows pulled a dropped file from the Mac and verified every byte");
 channel = outbound;
@@ -180,7 +184,7 @@ void ExpectKey(int vk, bool released)
 DATA replacement;
 do { replacement = Read(); } while (replacement.Type != PackageType.Clipboard);
 ExpectKey(0xA2, true);
-using var pushed = AuthenticatedStream.Open(callback, false, true);
+using var pushed = new ReferenceChannel(callback, false, true);
 ReceiveFile(pushed, PackageType.ClipboardPush, ClipboardPostAction.Other);
 Console.WriteLine("PASS  ClipboardPush serves the requested file across a later copy and a concurrent drop");
 
@@ -210,6 +214,46 @@ Send(Key(0x44, true));
 channel = outbound;
 ExpectKey(0x44, true);
 Console.WriteLine("PASS  Delayed duplicate input, counter wrap and out-of-order key release on two sockets");
+// Withhold the rest of each release until the press has been echoed. No third
+// input can unblock a reader waiting for more than the remaining bytes.
+for (int offset = 1; offset < Package.PACKAGE_SIZE; ++offset)
+{
+    byte[] pair = [.. Frame(Key(0x53)), .. Frame(Key(0x53, true))];
+    channel.FragmentPair(pair, Package.PACKAGE_SIZE + offset, () => ExpectKey(0x53, false));
+    ExpectKey(0x53, true);
+}
+Console.WriteLine("PASS  Every split of a final key release completes without further input");
+
+// Pause halfway through an inline transfer until a live keyboard reply arrives.
+byte[] image = RandomNumberGenerator.GetBytes(1024 * 1024);
+using var batch = new MemoryStream();
+foreach (var chunk in image.Chunk(48))
+{
+    byte[] raw = new byte[Package.PACKAGE_SIZE_EX];
+    chunk.CopyTo(raw, 16);
+    batch.Write(Frame(new DATA(raw) { Type = PackageType.ClipboardImage, Des = ID.ALL }));
+}
+int half = (int)batch.Length / Package.PACKAGE_SIZE_EX / 2 * Package.PACKAGE_SIZE_EX;
+channel.Write(batch.GetBuffer().AsSpan(0, half));
+Send(Key(0x4D));
+ExpectKey(0x4D, false);
+channel.Write(batch.GetBuffer().AsSpan(half, (int)batch.Length - half));
+Send(new DATA { Type = PackageType.ClipboardDataEnd, Des = ID.ALL });
+using var copy = new MemoryStream();
+while (true)
+{
+    var part = Read();
+    if (part.Type == PackageType.ClipboardDataEnd) break;
+    if (part.Type != PackageType.ClipboardImage || part.Src != mac.Src || part.Des != ID.ALL)
+        throw new InvalidDataException("Unexpected inline image message");
+    copy.Write(part.Bytes, 16, 48);
+}
+if (copy.Length != (image.Length + 47) / 48 * 48 ||
+    !copy.GetBuffer().AsSpan(0, image.Length).SequenceEqual(image) ||
+    copy.GetBuffer().AsSpan(image.Length, (int)copy.Length - image.Length).ContainsAnyExcept((byte)0))
+    throw new InvalidDataException("Incorrect inline image or padding");
+Console.WriteLine("PASS  1 MiB inline image round trip with keyboard input during transfer");
+
 channel = inbound;
 Send(new DATA { Type = PackageType.ByeBye, Des = ID.ALL });
 await client.WaitForExitAsync(timeout.Token);
@@ -219,7 +263,12 @@ Console.WriteLine("PASS  A single ByeBye disconnected both directions of the pai
 // The referenced classes also use these Windows-only application services.
 namespace MouseWithoutBorders.Core
 {
-    internal static class Logger { internal static void LogDebug(string _) {} }
+    internal static class Logger
+    {
+        internal static void LogDebug(string _) {}
+        internal static void Log(object _) {}
+        internal static string FormatException(Exception e) => e.Message;
+    }
     internal static class Common
     {
         internal static byte[] GetBytes(string value) => Encoding.ASCII.GetBytes(value);

@@ -7,7 +7,7 @@ enum LLKHFFlag: UInt32 {
     case up = 0x80
 }
 
-struct KeyboardData {
+struct KeyboardData: Sendable {
     var vkCode: UInt16
     var flags: UInt32
 
@@ -29,17 +29,8 @@ struct KeyboardData {
     }
 
     init(from packet: MWBPacket) {
-        // Protocol KEYBDDATA: wVk (int/UInt32) at data[8..11], dwFlags (int/UInt32) at data[12..15]
-        let rawVk = packet.dataUInt32(at: 8)
-        self.vkCode = UInt16(truncatingIfNeeded: rawVk)
-        self.flags = packet.dataUInt32(at: 12)
-    }
-
-    func write(to packet: inout MWBPacket) {
-        // Protocol KEYBDDATA: wVk (int/UInt32) at data[8..11], dwFlags (int/UInt32) at data[12..15]
-        // This overlaps with MOUSEDATA.WheelDelta and MOUSEDATA.dwFlags, matching PowerToys DATA.cs.
-        packet.setDataUInt32(UInt32(vkCode), at: 8)
-        packet.setDataUInt32(flags, at: 12)
+        vkCode = UInt16(truncatingIfNeeded: packet.fields.z)
+        flags = packet.fields.w
     }
 }
 
@@ -47,9 +38,8 @@ extension KeyboardData {
     func packet(to destination: MachineID) -> MWBPacket {
         var packet = MWBPacket(.keyboard, to: destination)
         let timestamp = UInt64(Date().timeIntervalSince1970 * 1000) + 62_135_596_800_000
-        packet.setDataUInt32(UInt32(truncatingIfNeeded: timestamp), at: 0)
-        packet.setDataUInt32(UInt32(timestamp >> 32), at: 4)
-        write(to: &packet)
+        packet.fields = SIMD4(
+            UInt32(truncatingIfNeeded: timestamp), UInt32(timestamp >> 32), UInt32(vkCode), flags)
         return packet
     }
 }

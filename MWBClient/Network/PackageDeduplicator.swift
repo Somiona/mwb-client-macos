@@ -6,10 +6,8 @@ struct PackageDeduplicator {
     private var switches = SequenceWindow()
 
     // Control messages use the 50-entry window from Receiver.PreProcess.
-    private var seenIDs: [UInt32] = []
+    private var seenIDs = RingBuffer<UInt32>()
     private var seenSet: Set<UInt32> = []
-    private var index: Int = 0
-    private static let capacity = 50
 
     mutating func accept(_ id: UInt32, type: PackageType) -> Bool {
         switch type {
@@ -19,17 +17,9 @@ struct PackageDeduplicator {
         default:
             guard seenSet.insert(id).inserted else { return false }
         }
-        if seenIDs.count < Self.capacity {
-            seenIDs.append(id)
-        } else {
-            let evicted = seenIDs[index]
-            seenSet.remove(evicted)
-            seenIDs[index] = id
-            index = (index + 1) % Self.capacity
-        }
+        if let evicted = seenIDs.append(id, keepingLast: 50) { seenSet.remove(evicted) }
         return true
     }
-
 }
 
 // SkSend assigns IDs before taking the socket lock. Allow gaps to fill

@@ -127,18 +127,26 @@ struct KeyCodeMapper: Sendable {
         0x69: 0x5C,  // VK_NUMPAD9
     ]
 
-    private static let reverse = Dictionary(uniqueKeysWithValues: standard.map { ($0.value, $0.key) })
-    private let toMac: [UInt16: UInt16]
-    private let toWindows: [UInt16: UInt16]
+    // Resolve the active layout once. A key event only indexes the resulting table.
+    private let toMac: [UInt16?]
+    private let toWindows: [KeyboardData?]
 
     init(layout: KeyboardLayout? = nil, source: KeyboardSource = KeyboardSource(), swapOptionCommand: Bool = false)
     {
-        var incoming = Self.standard
-        var outgoing = Self.reverse
+        var incoming = [UInt16?](repeating: nil, count: 256)
+        var outgoing = [KeyboardData?](repeating: nil, count: 128)
         func map(_ vk: UInt16, to code: UInt16) {
-            incoming[vk] = code
-            outgoing[code] = vk
+            let flags: UInt32 =
+                switch vk {
+                case 0x21...0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x6F, 0x90, 0xA3, 0xA5: LLKHFFlag.extended.rawValue
+                default: 0
+                }
+            incoming[Int(vk)] = code
+            outgoing[Int(code)] = KeyboardData(vkCode: vk, flags: flags)
         }
+        for (vk, code) in Self.standard { map(vk, to: code) }
+        outgoing[0x4C] = KeyboardData(vkCode: 0x0D, flags: LLKHFFlag.extended.rawValue)
+
         if swapOptionCommand {
             map(0x5B, to: 0x3A)
             map(0x5C, to: 0x3D)
@@ -165,18 +173,13 @@ struct KeyCodeMapper: Sendable {
 
     func macKey(_ key: WindowsKey) -> UInt16? {
         if key.keypadEnter { return 0x4C }
-        return toMac[key.vk]
+        let index = Int(key.vk)
+        return index < toMac.count ? toMac[index] : nil
     }
 
     func key(_ code: UInt16) -> KeyboardData? {
-        guard let vk = code == 0x4C ? UInt16(0x0D) : toWindows[code] else { return nil }
-        let extended =
-            switch vk {
-            case 0x0D: code == 0x4C
-            case 0x21...0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x6F, 0x90, 0xA3, 0xA5: true
-            default: false
-            }
-        return KeyboardData(vkCode: vk, flags: extended ? LLKHFFlag.extended.rawValue : 0)
+        let index = Int(code)
+        return index < toWindows.count ? toWindows[index] : nil
     }
 }
 

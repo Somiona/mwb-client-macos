@@ -9,5 +9,13 @@ enum MWBConstants {
 
     static let smallPacketSize = 32
     static let bigPacketSize = 64
-    static let dataFieldSize = 48
+    static let dataFieldOffset = 16
+    static let dataFieldSize = bigPacketSize - dataFieldOffset
+    static let batchSize = 16 * 1024
+    static let fileBlockSize = 256 * 1024
+    static let clipboardBatchSize = batchSize / bigPacketSize * dataFieldSize
+
+    static func clipboardFrameCount(_ length: Int) -> Int {
+        (length + dataFieldSize - 1) / dataFieldSize
+    }
 }

@@ -1,6 +1,7 @@
 import Foundation
 
 struct TransferHeader {
+    static let byteCount = 1024
     let count: Int
     let name: String
 
@@ -13,7 +14,8 @@ struct TransferHeader {
     }
 
     var filename: String {
-        name.replacingOccurrences(of: "\\", with: "/").components(separatedBy: "/").last ?? ""
+        guard let separator = name.lastIndex(where: { $0 == "\\" || $0 == "/" }) else { return name }
+        return String(name[name.index(after: separator)...])
     }
 
     init(count: Int, name: String) {
@@ -28,13 +30,15 @@ struct TransferHeader {
         else { throw WireError.invalidTransfer }
         self.count = count
         name = String(text[text.index(after: separator)...].prefix { $0 != "\0" })
-        guard !filename.isEmpty, filename != ".", filename != ".." else { throw WireError.invalidTransfer }
+        let leaf = filename
+        guard !leaf.isEmpty, leaf != ".", leaf != ".." else { throw WireError.invalidTransfer }
     }
 
     func encoded() throws -> Data {
-        let value = "\(count)*\(name)".data(using: .utf16LittleEndian)!
-        guard value.count <= 1024 else { throw WireError.invalidTransfer }
-        return value + Data(count: 1024 - value.count)
+        var value = "\(count)*\(name)".data(using: .utf16LittleEndian)!
+        guard value.count <= Self.byteCount else { throw WireError.invalidTransfer }
+        value.count = Self.byteCount
+        return value
     }
 }
 
@@ -57,16 +61,16 @@ struct FileOffer: Sendable {
         name = "C:\\MWB\\" + String(url.lastPathComponent.map { "\\/:*?\"<>|".contains($0) ? "_" : $0 })
     }
 
-    func send(to stream: AuthenticatedStream, reporter: TransferReporter) async throws {
+    func send(to stream: some MWBStream, reporter: TransferReporter) async throws {
         let header = TransferHeader(count: length, name: name)
         var progress = reporter.begin(.outgoing, filename: header.filename, size: length)
         try await stream.write(header.encoded())
         var offset = 0
+        var block = Data(count: min(MWBConstants.fileBlockSize, length))
         while offset < length {
             try Task.checkCancellation()
-            var block = Data(count: min(256 * 1024, length - offset))
             let n = block.withUnsafeMutableBytes {
-                pread(file.fileDescriptor, $0.baseAddress!, $0.count, off_t(offset))
+                pread(file.fileDescriptor, $0.baseAddress!, min($0.count, length - offset), off_t(offset))
             }
             guard n > 0 else { throw CocoaError(.fileReadCorruptFile) }
             try await stream.write(block.prefix(n))
@@ -88,16 +92,17 @@ enum ClipboardOffer: Sendable {
         }
     }
 
-    func send(to stream: AuthenticatedStream, reporter: TransferReporter) async throws {
+    func send(to stream: some MWBStream, reporter: TransferReporter) async throws {
         try await stream.expectEnd()
         switch self {
         case .file(let offer):
             try await offer.send(to: stream, reporter: reporter)
+            try await stream.finish(.payload(offer.length))
         case .memory(let data, let name):
             try await stream.write(TransferHeader(count: data.count, name: name).encoded())
             try await stream.write(data)
+            try await stream.finish(.payload(data.count))
         }
-        try await stream.finish()
     }
 }
 
@@ -107,15 +112,15 @@ struct ClipboardRequest {
     let action: ClipboardAction
 
     static func exchange(
-        _ stream: AuthenticatedStream, local: Machine, role: Role,
+        _ stream: some MWBStream, local: Machine, role: Role,
         push: Bool = false, action: ClipboardAction = .paste
     ) async throws -> Self {
-        var header = local.announce(push ? .clipboardPush : .clipboard, to: .none)
-        header.setDataUInt32(action.rawValue, at: 0)
-        try await stream.write(header.transmittedData)
-        let remote = MWBPacket(rawData: try await stream.read(64))
+        let header = MWBPacket(
+            clipboard: push ? .clipboardPush : .clipboard, from: local, to: .none, action: action)
+        try await stream.write(header, magic: nil)
+        let remote = try MWBPacket(clipboardHeader: await stream.read(MWBConstants.bigPacketSize))
         guard remote.packageType == .clipboard || (role == .server && remote.packageType == .clipboardPush),
-            let requested = ClipboardAction(rawValue: remote.dataUInt32(at: 0))
+            let requested = remote.postAction
         else { throw WireError.invalidTransfer }
         return try Self(
             peer: Machine(identification: remote),
@@ -149,11 +154,11 @@ struct ClipboardReceiver: Sendable {
     let policy: ClipboardPolicy
     let inbox: URL
 
-    func receive(_ stream: AuthenticatedStream, action: ClipboardAction, reporter: TransferReporter) async throws
+    func receive(_ stream: some MWBStream, action: ClipboardAction, reporter: TransferReporter) async throws
         -> ClipboardContent
     {
-        try await stream.finish()
-        let header = try TransferHeader(bytes: await stream.read(1024))
+        try await stream.finish(.request)
+        let header = try TransferHeader(bytes: await stream.read(TransferHeader.byteCount))
         let kind: ContentKind = action == .capture ? .image : header.kind
         guard policy.permits(kind), action != .desktop || kind == .file else { throw WireError.invalidTransfer }
         if kind == .file {
@@ -168,13 +173,13 @@ struct ClipboardReceiver: Sendable {
     }
 
     private func receiveBytes(
-        _ stream: AuthenticatedStream, length: Int,
+        _ stream: some MWBStream, length: Int,
         consume: (Data) throws -> Void
     ) async throws {
         var left = length
         while left > 0 {
             try Task.checkCancellation()
-            let slice = try await stream.read(min(left, AuthenticatedStream.maxPayload))
+            let slice = try await stream.read(upTo: min(left, MWBConstants.batchSize))
             try consume(slice)
             left -= slice.count
         }
@@ -183,7 +188,7 @@ struct ClipboardReceiver: Sendable {
     }
 
     private func receiveFile(
-        _ stream: AuthenticatedStream, _ header: TransferHeader,
+        _ stream: some MWBStream, _ header: TransferHeader,
         _ reporter: TransferReporter
     ) async throws -> ClipboardContent {
         let fs = FileManager.default

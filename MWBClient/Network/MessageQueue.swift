@@ -9,8 +9,7 @@ protocol PendingMessage: Sendable {
 // transition. The only move eligible for replacement is the unconsumed tail.
 final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
     private struct Buffer: Sendable {
-        var pending: [Element?] = []
-        var head = 0
+        var pending = RingBuffer<Element>()
         var finished = false
     }
 
@@ -21,11 +20,8 @@ final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
     func enqueue(_ value: Element) -> Bool {
         let result = buffer.withLock { state -> (accepted: Bool, notify: Bool) in
             guard !state.finished else { return (false, false) }
-            if let last = state.pending.last, let merged = last?.coalesced(with: value) {
-                state.pending[state.pending.count - 1] = merged
-                return (true, false)
-            }
-            let count = state.pending.count - state.head
+            if state.pending.replaceLast({ $0.coalesced(with: value) }) { return (true, false) }
+            let count = state.pending.count
             guard count < 2048 else { return (false, false) }
             state.pending.append(value)
             return (true, count == 0)
@@ -35,20 +31,7 @@ final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
     }
 
     func pop(when eligible: @Sendable (Element) -> Bool) -> Element? {
-        buffer.withLock { state in
-            guard state.head < state.pending.count, let value = state.pending[state.head], eligible(value)
-            else { return nil }
-            state.pending[state.head] = nil
-            state.head += 1
-            if state.head == state.pending.count {
-                state.pending.removeAll(keepingCapacity: true)
-                state.head = 0
-            } else if state.head >= 256 && state.head * 2 >= state.pending.count {
-                state.pending.removeFirst(state.head)
-                state.head = 0
-            }
-            return value
-        }
+        buffer.withLock { $0.pending.popFirst(when: eligible) }
     }
 
     func finish(with last: Element? = nil) {

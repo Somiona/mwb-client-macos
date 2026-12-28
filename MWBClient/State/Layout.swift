@@ -32,8 +32,7 @@ struct Layout: Codable, Equatable, Sendable {
 
     mutating func remove(_ index: Int) { slots[index] = "" }
 
-    func neighbor(of name: String, toward edge: Edge, online: [Machine]) -> Machine? {
-        guard let start = index(name) else { return nil }
+    fileprivate func neighbor(from start: Int, toward edge: Edge, online: [MachineID?]) -> MachineID? {
         let horizontal = edge == .left || edge == .right
         if oneRow && !horizontal { return nil }
         let stride = horizontal ? 1 : 2
@@ -43,22 +42,44 @@ struct Layout: Codable, Equatable, Sendable {
         for step in 1..<length {
             let next = position + direction * step
             if !wrap && !(0..<length).contains(next) { break }
-            let candidate = slots[start + ((next + length) % length - position) * stride]
-            if let peer = online.first(where: { $0.name.caseInsensitiveCompare(candidate) == .orderedSame }) {
-                return peer
-            }
+            let candidate = start + ((next + length) % length - position) * stride
+            if let peer = online[candidate] { return peer }
         }
         return nil
     }
 
     var messages: [MWBPacket] {
-        slots.enumerated().map { index, name in
-            var packet = MWBPacket(.matrix, from: MachineID(rawValue: UInt32(index + 1)))
-            if wrap { packet.type |= 2 }
-            if !oneRow { packet.type |= 4 }
-            packet.machineName = name
-            return packet
+        var flags = MatrixFlags()
+        if wrap { flags.insert(.wrap) }
+        if !oneRow { flags.insert(.twoRows) }
+        return slots.enumerated().map { index, name in
+            MWBPacket(matrixSlot: index, name: name, flags: flags)
         }
+    }
+}
+
+/// Resolve names when the layout or online machines change. Border crossings
+/// and the four keyboard shortcuts then use the same snapshot of machine IDs.
+struct ResolvedLayout: Sendable {
+    let slots: [MachineID?]
+    private var neighbors: [MachineID: [Edge: MachineID]] = [:]
+
+    init(_ layout: Layout, online: [Machine]) {
+        slots = layout.slots.map { name in
+            online.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.id
+        }
+        for (index, source) in slots.enumerated() {
+            guard let source else { continue }
+            for edge in Edge.allCases {
+                if let peer = layout.neighbor(from: index, toward: edge, online: slots) {
+                    neighbors[source, default: [:]][edge] = peer
+                }
+            }
+        }
+    }
+
+    func neighbor(of source: MachineID, toward edge: Edge) -> MachineID? {
+        neighbors[source]?[edge]
     }
 }
 
@@ -78,6 +99,7 @@ struct MatrixReceiver {
         names.append(name)
         guard names.count == 4 else { return nil }
         defer { names.removeAll(keepingCapacity: true) }
-        return Layout(names, oneRow: packet.type & 4 == 0, wrap: packet.type & 2 != 0)
+        return Layout(
+            names, oneRow: !packet.matrixFlags.contains(.twoRows), wrap: packet.matrixFlags.contains(.wrap))
     }
 }

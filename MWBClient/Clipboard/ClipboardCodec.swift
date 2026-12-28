@@ -84,40 +84,46 @@ enum ClipboardCodec {
     static let fileLimit = 100 * 1024 * 1024
 
     static func deflate(_ data: Data) throws -> Data {
-        try transform(data, operation: COMPRESSION_STREAM_ENCODE)
+        try transform(data, operation: .compress)
     }
 
     static func inflate(_ data: Data) throws -> Data {
-        try transform(data, operation: COMPRESSION_STREAM_DECODE)
+        try transform(data, operation: .decompress)
     }
 
-    private static func transform(_ input: Data, operation: compression_stream_operation) throws -> Data {
+    private static func transform(_ input: Data, operation: FilterOperation) throws -> Data {
         guard !input.isEmpty else { throw WireError.invalidTransfer }
-        let size = 65536
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
-        defer { buffer.deallocate() }
-        return try input.withUnsafeBytes { bytes in
-            var stream = compression_stream(
-                dst_ptr: buffer, dst_size: size,
-                src_ptr: bytes.bindMemory(to: UInt8.self).baseAddress!, src_size: input.count, state: nil)
-            guard compression_stream_init(&stream, operation, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
-                throw WireError.invalidTransfer
-            }
-            defer { compression_stream_destroy(&stream) }
-            stream.src_ptr = bytes.bindMemory(to: UInt8.self).baseAddress!
-            stream.src_size = input.count
-            var output = Data()
-            repeat {
-                stream.dst_ptr = buffer
-                stream.dst_size = size
-                let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-                guard status != COMPRESSION_STATUS_ERROR else { throw WireError.invalidTransfer }
-                let count = size - stream.dst_size
-                guard output.count + count <= imageLimit else { throw WireError.oversized }
-                output.append(buffer, count: count)
-                if status == COMPRESSION_STATUS_END { return output }
-                guard count > 0 else { throw WireError.invalidTransfer }
-            } while true
+        var output = Data()
+        let filter = try OutputFilter(operation, using: .zlib) { chunk in
+            guard let chunk else { return }
+            guard output.count + chunk.count <= imageLimit else { throw WireError.oversized }
+            output.append(chunk)
+        }
+        try filter.write(input)
+        try filter.finalize()
+        return output
+    }
+}
+
+/// Reserve the same range of message IDs for every recipient. Each writer
+/// builds its next batch on demand, independently of slower peers.
+struct InlineCopy: Sendable {
+    let type: PackageType
+    let bytes: Data
+    let sender: MachineID
+    let firstID: UInt32
+
+    var end: MWBPacket {
+        var packet = MWBPacket(.clipboardDataEnd, from: sender)
+        packet.id = firstID &+ UInt32(MWBConstants.clipboardFrameCount(bytes.count))
+        return packet
+    }
+
+    func batches(magic: UInt32) -> some Sequence<Data> {
+        bytes.chunks(ofSize: MWBConstants.clipboardBatchSize).lazy.map { payload in
+            let offset = (payload.startIndex - bytes.startIndex) / MWBConstants.dataFieldSize
+            return MWBPacket.clipboardBatch(
+                type, payload: payload, from: sender, firstID: firstID &+ UInt32(offset), magic: magic)
         }
     }
 }
@@ -132,7 +138,7 @@ struct InlineClipboard {
             bytes.count < ClipboardCodec.inlineLimit
         else { throw WireError.invalidTransfer }
         type = packet.packageType
-        bytes.append(packet.data)
+        packet.appendPayload(to: &bytes)
     }
 
     mutating func finish() -> ClipboardContent? {

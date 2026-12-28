@@ -43,6 +43,7 @@ struct Preferences: Codable, Equatable {
     var checkForUpdates = true
     var showStatus = false
     var debugLogging = false
+    private var savedProtocol: WireProtocol?
     var sameSubnet = false
     var reverseDNS = false
     var mappings = ""
@@ -58,6 +59,13 @@ struct Preferences: Codable, Equatable {
     var shortcuts = Shortcuts()
 
     var local: Machine { Machine(id: MachineID(rawValue: id), name: name) }
+
+    var wireProtocol: WireProtocol { savedProtocol ?? .authenticated }
+
+    var useLegacyProtocol: Bool {
+        get { wireProtocol == .legacy }
+        set { savedProtocol = newValue ? .legacy : .authenticated }
+    }
 
     var input: InputOptions {
         get { savedInput ?? InputOptions() }
@@ -191,7 +199,8 @@ final class SettingsStore {
         options = updated
         return NodeConfiguration(
             local: options.local, key: key, generated: mode == .host,
-            seed: address, policy: options.network, clipboard: options.clipboard)
+            seed: address, policy: options.network, clipboard: options.clipboard,
+            wireProtocol: options.wireProtocol)
     }
 
     private func sameTarget(_ target: TargetComputer) -> Bool {
