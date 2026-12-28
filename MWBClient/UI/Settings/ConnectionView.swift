@@ -24,7 +24,7 @@ struct ConnectionView: View {
 
     private var hostSection: some View {
         Section("Host on this Mac") {
-            TextField("This Mac", text: Binding(get: { settings.options.name }, set: settings.rename))
+            TextField("This Mac", text: Binding(get: { settings.options.name }, set: { settings.rename($0) }))
                 .disabled(coordinator.running)
             LabeledContent("Pairing key") {
                 if showHostKey {
@@ -66,7 +66,7 @@ struct ConnectionView: View {
         return Section("Connect to another computer") {
             TextField(
                 "Hostname or IP",
-                text: Binding(get: { settings.target.address }, set: settings.editTargetAddress),
+                text: Binding(get: { settings.target.address }, set: { settings.editTargetAddress($0) }),
                 prompt: Text("Computer name or IP address")
             )
             .disabled(coordinator.running)
@@ -168,7 +168,9 @@ struct ConnectionView: View {
         @Bindable var settings = settings
         return Section("App behavior") {
             Toggle("Auto-connect on launch", isOn: $settings.options.autoConnect)
-            Toggle("Start at login", isOn: Binding(get: { settings.options.startAtLogin }, set: setLoginItem))
+            Toggle(
+                "Start at login",
+                isOn: Binding(get: { settings.options.startAtLogin }, set: { setLoginItem($0) }))
             if let loginError { Text(loginError).foregroundStyle(.red) }
             Toggle("Show in menu bar", isOn: $settings.options.showInMenuBar)
             Toggle("Hide Dock icon", isOn: $settings.options.hideDockIcon)
