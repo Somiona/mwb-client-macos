@@ -26,9 +26,8 @@ jobs:
                   brew install xcodegen
                   xcodegen generate
 
-            - name: Build the App
-              run: |
-                  xcodebuild -project MWBClient.xcodeproj -scheme MWBClient -destination 'platform=macOS' -configuration Release -derivedDataPath ./build/DerivedData SYMROOT=./build/Products build
+            - name: Build and verify the universal Mac app
+              run: make build CONFIG=Release
 
             - name: Create DMG
               run: |

@@ -57,7 +57,9 @@ make build CONFIG=Release
 make test
 ```
 
-The Release app is at `build/Products/Release/MWBClient.app`. Use `make run` for a local Debug build. Change targets and build settings in `project.yml` and regenerate the Xcode project after adding, renaming or removing files.
+The Release build produces one [universal Mac app](https://developer.apple.com/documentation/apple-silicon/building-a-universal-macos-binary) at `build/Products/Release/MWBClient.app`. Xcode builds both Apple silicon (`arm64`) and Intel (`x86_64`) code into the same executable. The build checks both architectures and verifies the app signature before packaging.
+
+Use `make run` for a local Debug build. Change targets and build settings in `project.yml` and regenerate the Xcode project after adding, renaming or removing files.
 
 To compile the executable with Swift Package Manager, run `swift build -c release`. The standalone Command Line Tools can build it with the macOS 26 SDK. If the default SDK requires a missing `SwiftUIMacros` plugin, select an installed 26.x SDK, for example `swift build -c release --sdk "$(xcrun --sdk macosx26.5 --show-sdk-path)"`. Use full Xcode for XCTest and the installable app bundle with its icon, permissions and version information.
 
