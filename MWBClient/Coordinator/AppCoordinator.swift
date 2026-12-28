@@ -9,13 +9,19 @@ enum ConnectionState: String {
     case connected = "Connected"
 }
 
+enum InputSharingState {
+    case inactive, needsAccessibility, startFailed, active
+}
+
 @MainActor @Observable
 final class AppCoordinator {
     let settings: SettingsStore
+    let transfers = TransferPanel()
     private(set) var connectionState = ConnectionState.disconnected
     private(set) var peers: [Machine] = []
     private(set) var statuses: [String: String] = [:]
-    private(set) var isSharingEnabled = false
+    private(set) var inputState = InputSharingState.inactive
+    var isSharingEnabled: Bool { inputState == .active }
     private(set) var errorMessage: String?
     private(set) var lastActivity: String?
     private var resumeAfterSleep = false
@@ -29,6 +35,7 @@ final class AppCoordinator {
 
     init(settings: SettingsStore) {
         self.settings = settings
+        transfers.cancelTransfer = { [weak self] id in self?.node?.submit(.clipboard(.cancelTransfer(id))) }
         settings.onChange = { [weak self] old, new in
             if old.clipboard != new.clipboard {
                 self?.node?.submit(.clipboard(.policy(new.clipboard)))
@@ -38,6 +45,11 @@ final class AppCoordinator {
     }
 
     var running: Bool { connectionState != .disconnected }
+
+    func openMainWindow() {
+        presentSettings?()
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     func reconnect() {
         if let mode = settings.options.lastMode { connect(mode) }
@@ -96,7 +108,15 @@ final class AppCoordinator {
         case .clipboard(let content, let action):
             clipboard?.receive(content, action: action)
         case .clipboardFailure(let message): show(message)
-        case .transferred: show("Transfer complete")
+        case .transfer(let change):
+            let completed = transfers.update(change)
+            switch change {
+            case .sent: show("File sent", transfer: completed)
+            case .received: show("File received", transfer: completed)
+            case .failed(_, let message):
+                show(completed == nil ? message : "File transfer failed", transfer: completed)
+            case .started, .advanced, .cancelled: break
+            }
         }
     }
 
@@ -108,14 +128,19 @@ final class AppCoordinator {
         manager.start(settings.options.clipboard)
         permissions = Task {
             while !Task.isCancelled {
-                let permitted = InputCapture.hasAccessibilityPermission()
-                if permitted && !isSharingEnabled { isSharingEnabled = controller.start() }
-                if !permitted && isSharingEnabled {
-                    controller.stop()
-                    isSharingEnabled = false
-                }
+                checkInputAccess()
                 try? await Task.sleep(for: .seconds(2))
             }
+        }
+    }
+
+    func checkInputAccess(retry: Bool = false) {
+        guard let input else { return }
+        if !InputCapture.hasAccessibilityPermission() {
+            if isSharingEnabled { input.stop() }
+            inputState = .needsAccessibility
+        } else if !isSharingEnabled && (inputState != .startFailed || retry) {
+            inputState = input.start() ? .active : .startFailed
         }
     }
 
@@ -124,7 +149,7 @@ final class AppCoordinator {
         permissions = nil
         input?.stop()
         input = nil
-        isSharingEnabled = false
+        inputState = .inactive
         clipboard?.stop()
         clipboard = nil
         PowerManager.shared.releaseAssertion()
@@ -134,6 +159,7 @@ final class AppCoordinator {
         resumeAfterSleep = false
         observation?.cancel()
         observation = nil
+        transfers.interrupt()
         stopSharing()
         let previous = node
         node = nil
@@ -173,20 +199,25 @@ final class AppCoordinator {
         }
     }
 
-    func displaysChanged() { input?.displaysChanged() }
+    func displaysChanged() {
+        input?.displaysChanged()
+        transfers.position()
+    }
 
-    private func show(_ status: String) {
+    private func show(_ status: String, transfer: TransferItem? = nil) {
         lastActivity = status
         guard settings.options.showStatus else { return }
         mwbInfo(MWBLog.coordinator, status)
+        let name = transfer?.name
+        let identifier = transfer.map { "mwb-file-" + $0.id.uuidString } ?? "mwb-status"
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { configuration in
             guard configuration.authorizationStatus == .authorized else { return }
             let content = UNMutableNotificationContent()
-            content.title = "Mouse Without Borders"
-            content.body = status
+            content.title = name == nil ? "Mouse Without Borders" : status
+            content.body = name ?? status
             UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: "mwb-status", content: content, trigger: nil))
+                UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
         }
     }
 }

@@ -11,9 +11,7 @@ struct NodeConfiguration: Sendable {
     var port = MWBConstants.clipboardPort
     var remotePort = MWBConstants.clipboardPort
     var loopbackOnly = false
-    var desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0].appendingPathComponent(
-        "MouseWithoutBorders")
-    var staging = FileManager.default.temporaryDirectory.appendingPathComponent("MWB Clipboard")
+    var inbox = FileInbox.directory
 }
 
 enum NodeEvent: Sendable {
@@ -24,7 +22,7 @@ enum NodeEvent: Sendable {
     case packet(Machine, MWBPacket)
     case clipboard(ClipboardContent, ClipboardAction)
     case clipboardFailure(String)
-    case transferred
+    case transfer(TransferEvent)
 }
 
 enum NodeCommand: Sendable {
@@ -36,6 +34,7 @@ enum NodeCommand: Sendable {
 }
 
 enum ClipboardCommand: Sendable {
+    case cancelTransfer(UUID)
     case share(ClipboardContent?)
     case policy(ClipboardPolicy)
     case switched(MachineID)
@@ -81,7 +80,7 @@ actor NetworkManager {
     }
 
     nonisolated func submit(_ command: NodeCommand) { commands.continuation.yield(command) }
-    func emit(_ event: NodeEvent) { output.yield(event) }
+    nonisolated func emit(_ event: NodeEvent) { output.yield(event) }
 
     func start() throws {
         guard !running else { return }
@@ -134,6 +133,7 @@ actor NetworkManager {
         commands.continuation.finish()
         for worker in workers { worker.cancel() }
         for listener in listeners.values { listener.cancel() }
+        let pendingTransfers = transfers.connections.values.map(\.worker)
         transfers.reset()
         send(MWBPacket(.byeBye))
         let closing = Array(links.values)
@@ -146,6 +146,7 @@ actor NetworkManager {
         for link in closing { await link.writer.value }
         deadline.cancel()
         for socket in sockets.values { socket.cancel() }
+        for transfer in pendingTransfers { await transfer.value }
         output.finish()
     }
 

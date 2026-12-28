@@ -12,16 +12,11 @@ struct PermissionsView: View {
                     )
                     .foregroundStyle(granted ? Color.green : Color.secondary)
                 }
-                Button("Open Accessibility Settings") {
-                    NSWorkspace.shared.open(
-                        URL(
-                            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                        )!)
-                }
+                Button("Open Accessibility Settings", action: InputCapture.openAccessibilitySettings)
             }
             Section("Optional permissions") {
                 Text(
-                    "Screen Recording is only needed to answer remote screenshot requests. Desktop folder access allows incoming file drops."
+                    "Screen Recording is only needed to answer remote screenshot requests. Desktop folder access allows incoming files."
                 )
                 Button("Open Privacy & Security") {
                     NSWorkspace.shared.open(

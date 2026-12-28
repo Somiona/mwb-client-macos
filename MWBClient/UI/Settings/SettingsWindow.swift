@@ -22,6 +22,13 @@ struct SettingsWindow: View {
             .listStyle(.sidebar)
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 4) {
+                    Button {
+                        coordinator.transfers.showTray()
+                    } label: {
+                        Label("File transfers", systemImage: "tray.full")
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.bottom, 8)
                     HStack(spacing: 6) {
                         Spacer()
                         Circle()

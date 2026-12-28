@@ -13,8 +13,9 @@ final class InputCapture {
 
     static func hasAccessibilityPermission() -> Bool { AXIsProcessTrusted() }
 
-    static func showPermissionAlert() {
-        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    static func openAccessibilitySettings() {
+        NSWorkspace.shared.open(
+            URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
     func start() -> Bool {

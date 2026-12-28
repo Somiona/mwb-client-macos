@@ -13,7 +13,7 @@ struct ClipboardView: View {
                 }.disabled(!settings.options.clipboard.enabled)
             } footer: {
                 Text(
-                    "Share new text, rich text and HTML. Copy one local file up to 100 MB, then switch machines to paste it. Dropped files appear in Desktop/MouseWithoutBorders."
+                    "Copy one local file up to 100 MB, then switch machines to paste it. Incoming files are saved in Desktop/MWB."
                 )
             }
             Section {

@@ -14,13 +14,24 @@ struct DirectedOffer {
 }
 
 struct ClipboardSession {
+    struct Connection {
+        let socket: NWConnection
+        let worker: Task<Void, Never>
+        var peer: MachineID
+
+        func cancel() {
+            worker.cancel()
+            socket.cancel()
+        }
+    }
+
     var policy = ClipboardPolicy()
     var pending: (id: MachineID, expires: ContinuousClock.Instant)?
     var waiting: [MachineID: (ClipboardAction, ContinuousClock.Instant)] = [:]
     var copy: ClipboardOffer?
     var drag: DirectedOffer?
     var capture: DirectedOffer?
-    var connections: [ObjectIdentifier: (NWConnection, MachineID)] = [:]
+    var connections: [UUID: Connection] = [:]
 
     mutating func expire() {
         if let drag, drag.expired { self.drag = nil }
@@ -29,12 +40,12 @@ struct ClipboardSession {
     }
 
     mutating func reset() {
-        for (socket, _) in connections.values { socket.cancel() }
+        for connection in connections.values { connection.cancel() }
         self = ClipboardSession(policy: policy)
     }
 
     mutating func disconnected(_ id: MachineID) {
-        for (socket, peer) in connections.values where peer == id { socket.cancel() }
+        for connection in connections.values where connection.peer == id { connection.cancel() }
         if pending?.id == id { pending = nil }
         if drag?.recipient == id { drag = nil }
         if capture?.recipient == id { capture = nil }
@@ -54,6 +65,8 @@ extension NetworkManager {
     func handleClipboard(_ command: ClipboardCommand) {
         do {
             switch command {
+            case .cancelTransfer(let id):
+                transfers.connections[id]?.cancel()
             case .policy(let policy):
                 transfers.reset()
                 transfers.policy = policy
@@ -142,21 +155,23 @@ extension NetworkManager {
             socket.cancel()
             return
         }
-        let id = ObjectIdentifier(socket)
-        transfers.connections[id] = (socket, request?.peer.id ?? .none)
-        Task {
+        let id = UUID()
+        let worker = Task {
             defer {
                 socket.cancel()
                 transfers.connections[id] = nil
             }
-            do { try await transfer(socket, request) } catch {
-                if transfers.connections[id] != nil { emit(.clipboardFailure(error.localizedDescription)) }
+            do {
+                try await transfer(socket, request, id: id)
+            } catch {
+                emit(.transfer(Task.isCancelled ? .cancelled(id) : .failed(id, error.localizedDescription)))
             }
         }
+        transfers.connections[id] = .init(socket: socket, worker: worker, peer: request?.peer.id ?? .none)
     }
 
-    private func transfer(_ socket: NWConnection, _ request: ClipboardRequest?) async throws {
-        let token = ObjectIdentifier(socket)
+    private func transfer(_ socket: NWConnection, _ request: ClipboardRequest?, id: UUID) async throws {
+        try Task.checkCancellation()
         let role: Role = request == nil ? .server : .client
         let stream = try await AuthenticatedStream.open(socket, role: role, channel: .clipboard, key: config.key)
         let deadline = socket.deadline(30)
@@ -166,31 +181,32 @@ extension NetworkManager {
             push: request?.push ?? false, action: request?.action ?? .paste)
         let peer = info.peer
         _ = try await config.policy.validate(socket, name: peer.name)
-        guard let route = link(to: peer.id), route.peer == peer, request == nil || request?.peer == peer,
-            transfers.connections[token] != nil
+        try Task.checkCancellation()
+        guard let route = link(to: peer.id), route.peer == peer, request == nil || request?.peer == peer
         else { throw WireError.identity }
-        transfers.connections[token] = (socket, peer.id)
+        transfers.connections[id]?.peer = peer.id
         if role == .server && info.push {
             guard let (action, expires) = transfers.waiting.removeValue(forKey: peer.id),
                 action == info.action, expires > .now
             else { throw WireError.invalidTransfer }
         }
+        let reporter = TransferReporter(id: id, peer: peer.name) { [self] in emit(.transfer($0)) }
         let sending = role == .client ? info.push : !info.push
         if sending {
             guard let offer = transfers.offer(to: peer.id, action: info.action) else {
                 throw WireError.invalidTransfer
             }
             deadline.cancel()
-            try await offer.send(to: stream)
+            try await offer.send(to: stream, reporter: reporter)
             if info.action == .desktop { transfers.drag = nil }
             if info.action == .capture { transfers.capture = nil }
-            emit(.transferred)
+            if case .file = offer { emit(.transfer(.sent(id))) }
         } else {
-            let receiver = ClipboardReceiver(
-                policy: transfers.policy, desktop: config.desktop, staging: config.staging)
+            let receiver = ClipboardReceiver(policy: transfers.policy, inbox: config.inbox)
             deadline.cancel()
-            let content = try await receiver.receive(stream, action: info.action)
-            if transfers.connections[token] != nil && link(to: peer.id) != nil {
+            let content = try await receiver.receive(stream, action: info.action, reporter: reporter)
+            if case .file(let url) = content { emit(.transfer(.received(id, url))) }
+            if !Task.isCancelled && link(to: peer.id) != nil {
                 emit(.clipboard(content, info.action))
             }
         }

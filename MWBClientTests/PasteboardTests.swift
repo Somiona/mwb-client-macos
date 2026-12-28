@@ -5,6 +5,33 @@ import XCTest
 
 @MainActor
 final class PasteboardTests: XCTestCase {
+    func testAFileDropPreservesTheClipboardAndACopyCanBePastedWithoutSendingItBack() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + " 资料.txt")
+        try Data("received".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        board.setString("local selection", forType: .string)
+        let switched = expectation(description: "Switched after the file arrived")
+        let service = ClipboardManager(
+            board: board,
+            submit: { command in
+                if case .clipboard(.share(.file)) = command { XCTFail("Echoed the received file") }
+                if case .clipboard(.switched) = command { switched.fulfill() }
+            }, report: { _ in })
+        service.start(ClipboardPolicy())
+        defer { service.stop() }
+        service.receive(.file(file), action: .desktop)
+        XCTAssertEqual(board.string(forType: .string), "local selection")
+        service.receive(.file(file), action: .paste)
+        service.switched(to: .random())
+        await fulfillment(of: [switched], timeout: 3)
+        let pasted =
+            board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        XCTAssertEqual(pasted, [file])
+    }
+
     func testImmediateSwitchPublishesOnlyTheNewCopyAndDoesNotEchoIt() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

@@ -17,7 +17,7 @@ settings:
     PRODUCT_BUNDLE_IDENTIFIER: com.mwb.client
     INFOPLIST_FILE: MWBClient/App/Info.plist
     MARKETING_VERSION: "b1.1.1"
-    CURRENT_PROJECT_VERSION: "3"
+    CURRENT_PROJECT_VERSION: "4"
 
 targets:
   MWBClient:
@@ -42,8 +42,9 @@ targets:
     info:
       path: MWBClient/App/Info.plist
       properties:
+        LSUIElement: true
         NSLocalNetworkUsageDescription: Connect to computers paired with Mouse Without Borders for input and clipboard sharing.
-        NSDesktopFolderUsageDescription: Save files dropped from a paired computer in Desktop/MouseWithoutBorders.
+        NSDesktopFolderUsageDescription: Save files received from paired computers in Desktop/MWB.
         CFBundlePackageType: APPL
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)

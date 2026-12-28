@@ -32,8 +32,10 @@ In **Screen Layout**, drag computers to swap slots, choose a single row or two r
 ## Clipboard and files
 
 - Enable **Share clipboard** on both sides. New text, RTF, HTML and images can be shared. Small content travels on the message connection. For larger content and files, switch to the receiving computer within 30 seconds of copying.
-- **Copy and paste** one local file up to 100 MiB. After transfer, paste in Finder or Explorer. On macOS the received file is staged in temporary storage and the pasteboard holds its file URL.
-- **Drag** one local file across the screen boundary and release on the destination. Mac drops go to `~/Desktop/MouseWithoutBorders`. Allow Desktop folder access when prompted. A duplicate name keeps the existing file intact. Folders, network files and batches of files are unsupported.
+- **Copy and paste** one local file up to 100 MiB. Switch to the receiving computer to start the transfer. On macOS, the file is ready to paste once the transfer finishes.
+- **Drag** one local file across the screen boundary and release on the destination. A drop on the Mac leaves the clipboard and the frontmost app alone. Folders, network files and batches of files are unsupported.
+- **Incoming files** are saved in `~/Desktop/MWB`. Allow Desktop folder access when prompted. If a name already exists, the new file gets a numbered suffix.
+- **File transfers** shows progress and recent files. Open it from the sidebar or the menu bar. Drag a received file into any app that accepts file drops, double-click to open it, or choose **Copy** from its context menu. Clearing the tray leaves the files on disk. The tray keeps up to 30 finished transfers until you quit.
 - **Screenshots** require explicit opt-in on the Mac being captured and Screen Recording permission. This Mac shares its main display. Incoming screenshots go to the clipboard.
 
 Windows services, UAC and login desktops are outside the macOS app's scope. The automated tests cover the network transfer. Physical input and Finder-to-Explorer drag gestures still need hands-on verification.

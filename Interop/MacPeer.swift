@@ -6,7 +6,7 @@ import Foundation
         let config = NodeConfiguration(
             local: Machine(id: .random(), name: "MAC"), key: readLine()!,
             seed: "127.0.0.1", port: port + 2, remotePort: port, loopbackOnly: true,
-            staging: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(
+            inbox: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(
                 "receive"))
         let node = NetworkManager(config, layout: Layout(["MAC"]))
         try await node.start()
@@ -34,8 +34,8 @@ import Foundation
                 let control = KeyCodeMapper.key(0x3B, released: false)!
                 node.submit(.send(control.packet(to: peer.id)))
                 node.submit(.clipboard(.switched(peer.id)))
-            case .clipboardFailure:
-                let saved = FileManager.default.enumerator(at: config.staging, includingPropertiesForKeys: nil)
+            case .transfer(.failed):
+                let saved = FileManager.default.enumerator(at: config.inbox, includingPropertiesForKeys: nil)
                 let files = (saved?.allObjects as? [URL] ?? []).filter { !$0.hasDirectoryPath }
                 guard !rejectedPartial, let peer, files.isEmpty else { throw WireError.invalidTransfer }
                 rejectedPartial = true
@@ -50,7 +50,7 @@ import Foundation
                 }
                 node.submit(.clipboard(.drag(url, peer.id)))
                 node.submit(.clipboard(.released))
-            case .transferred:
+            case .transfer(.sent):
                 guard let peer else { throw WireError.closed }
                 transferred = true
                 node.submit(.send(KeyCodeMapper.key(0x3B, released: true)!.packet(to: peer.id)))

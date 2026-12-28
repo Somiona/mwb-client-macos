@@ -58,7 +58,10 @@ struct FileOffer: Sendable {
         name = "C:\\MWB\\" + String(url.lastPathComponent.map { "\\/:*?\"<>|".contains($0) ? "_" : $0 })
     }
 
-    func send(to stream: AuthenticatedStream) async throws {
+    func send(to stream: AuthenticatedStream, reporter: TransferReporter) async throws {
+        let header = TransferHeader(count: length, name: name)
+        var progress = reporter.begin(.outgoing, filename: header.filename, size: length)
+        try await stream.write(header.encoded())
         var offset = 0
         while offset < length {
             try Task.checkCancellation()
@@ -69,6 +72,7 @@ struct FileOffer: Sendable {
             guard n > 0 else { throw CocoaError(.fileReadCorruptFile) }
             try await stream.write(block.prefix(n))
             offset += n
+            progress.update(offset)
         }
     }
 }
@@ -87,12 +91,11 @@ enum ClipboardOffer: Sendable {
         }
     }
 
-    func send(to stream: AuthenticatedStream) async throws {
+    func send(to stream: AuthenticatedStream, reporter: TransferReporter) async throws {
         try await stream.expectEnd()
         switch self {
         case .file(let offer):
-            try await stream.write(TransferHeader(count: offer.length, name: offer.name).encoded())
-            try await offer.send(to: stream)
+            try await offer.send(to: stream, reporter: reporter)
         case .memory(let data, let name):
             try await stream.write(TransferHeader(count: data.count, name: name).encoded())
             try await stream.write(data)
@@ -124,19 +127,41 @@ struct ClipboardRequest {
     }
 }
 
+enum FileInbox {
+    static let directory = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("MWB", isDirectory: true)
+
+    // Publish only a complete file. Two peers can finish sending the same name at the same time.
+    static func commit(_ partial: URL, named filename: String) throws -> URL {
+        let folder = partial.deletingLastPathComponent()
+        let original = folder.appendingPathComponent(filename)
+        let base = original.deletingPathExtension().lastPathComponent
+        let ext = original.pathExtension.isEmpty ? "" : "." + original.pathExtension
+        var number = 1
+        var target = original
+        while renamex_np(partial.path, target.path, UInt32(RENAME_EXCL)) != 0 {
+            guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            number += 1
+            target = folder.appendingPathComponent("\(base) (\(number))\(ext)")
+        }
+        return target
+    }
+}
+
 struct ClipboardReceiver: Sendable {
     let policy: ClipboardPolicy
-    let desktop: URL
-    let staging: URL
+    let inbox: URL
 
-    func receive(_ stream: AuthenticatedStream, action: ClipboardAction) async throws -> ClipboardContent {
+    func receive(_ stream: AuthenticatedStream, action: ClipboardAction, reporter: TransferReporter) async throws
+        -> ClipboardContent
+    {
         try await stream.finish()
         let header = try TransferHeader(bytes: await stream.read(1024))
         let kind: ContentKind = action == .capture ? .image : header.kind
         guard policy.permits(kind), action != .desktop || kind == .file else { throw WireError.invalidTransfer }
         if kind == .file {
             guard action != .paste || header.count <= ClipboardCodec.fileLimit else { throw WireError.oversized }
-            return try await receiveFile(stream, header, action)
+            return try await receiveFile(stream, header, reporter)
         }
         guard header.count <= ClipboardCodec.imageLimit else { throw WireError.oversized }
         var data = Data()
@@ -162,23 +187,25 @@ struct ClipboardReceiver: Sendable {
 
     private func receiveFile(
         _ stream: AuthenticatedStream, _ header: TransferHeader,
-        _ action: ClipboardAction
+        _ reporter: TransferReporter
     ) async throws -> ClipboardContent {
         let fs = FileManager.default
-        let directory = action == .desktop ? desktop : staging.appendingPathComponent(UUID().uuidString)
-        try fs.createDirectory(at: directory, withIntermediateDirectories: true)
-        let partial = directory.appendingPathComponent(".\(UUID().uuidString).partial")
+        var progress = reporter.begin(.incoming, filename: header.filename, size: header.count)
+        try fs.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let partial = inbox.appendingPathComponent(".\(reporter.id).partial")
         try Data().write(to: partial, options: .withoutOverwriting)
         var committed = false
         defer { if !committed { try? fs.removeItem(at: partial) } }
         let handle = try FileHandle(forWritingTo: partial)
-        try await receiveBytes(stream, length: header.count) { try handle.write(contentsOf: $0) }
+        var received = 0
+        try await receiveBytes(stream, length: header.count) { bytes in
+            try handle.write(contentsOf: bytes)
+            received += bytes.count
+            progress.update(received)
+        }
         try handle.close()
-        let original = directory.appendingPathComponent(header.filename)
-        let target =
-            fs.fileExists(atPath: original.path)
-            ? directory.appendingPathComponent("\(UUID().uuidString)-\(header.filename)") : original
-        try fs.moveItem(at: partial, to: target)
+        try Task.checkCancellation()
+        let target = try FileInbox.commit(partial, named: header.filename)
         committed = true
         return .file(target)
     }

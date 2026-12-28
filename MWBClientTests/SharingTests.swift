@@ -121,7 +121,10 @@ final class SharingTests: XCTestCase {
                 }
                 XCTAssertEqual(file.lastPathComponent, source.lastPathComponent)
                 XCTAssertEqual(try Data(contentsOf: file), bytes)
-                XCTAssertFalse(file.path.hasPrefix(desktop.path))
+                let inbox = target == guestID ? guestInbox : hostInbox
+                XCTAssertEqual(
+                    file.standardizedFileURL,
+                    inbox.appendingPathComponent(source.lastPathComponent).standardizedFileURL)
             }
 
             let empty = folder.appendingPathComponent("empty.txt")
@@ -133,7 +136,7 @@ final class SharingTests: XCTestCase {
                 return XCTFail("Expected a drop")
             }
             XCTAssertEqual(
-                drop.standardizedFileURL, desktop.appendingPathComponent("empty.txt").standardizedFileURL)
+                drop.standardizedFileURL, guestInbox.appendingPathComponent("empty.txt").standardizedFileURL)
             XCTAssertEqual(try Data(contentsOf: drop).count, 0)
         }
     }
@@ -181,7 +184,7 @@ final class SharingTests: XCTestCase {
                 return XCTFail("A screenshot must arrive as an image")
             }
             XCTAssertEqual(received, image)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: desktop.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: guestInbox.path))
         }
     }
 
@@ -265,10 +268,10 @@ final class SharingTests: XCTestCase {
             _ = try await guest.input(.clipboardDragDropOperation)
             host.submit(.clipboard(.cancelDrag))
             _ = try await guest.input(.clipboardDragDropEnd)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: desktop.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: guestInbox.path))
 
-            try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
-            let original = desktop.appendingPathComponent("report.txt")
+            try FileManager.default.createDirectory(at: guestInbox, withIntermediateDirectories: true)
+            let original = guestInbox.appendingPathComponent("report.txt")
             try Data("existing".utf8).write(to: original)
             host.submit(.clipboard(.drag(source, guestID)))
             _ = try await guest.input(.clipboardDragDropOperation)
@@ -278,11 +281,51 @@ final class SharingTests: XCTestCase {
             }
             XCTAssertEqual(try Data(contentsOf: original), Data("existing".utf8))
             XCTAssertEqual(try Data(contentsOf: drop), Data("new".utf8))
+            XCTAssertEqual(drop.lastPathComponent, "report (2).txt")
+        }
+    }
+
+    func testCancellingAnIncomingFileLeavesNoPartialFileAndSharingContinues() async throws {
+        try await withPair { host, guest in
+            let file = folder.appendingPathComponent("cancel-me.bin")
+            try Data().write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: 256 * 1024 * 1024)
+            try handle.close()
+            host.submit(.clipboard(.drag(file, guestID)))
+            _ = try await guest.input(.clipboardDragDropOperation)
+            guest.submit(.clipboard(.drop(hostID)))
+            let transfer = try await guest.next { event -> FileTransfer? in
+                if case .transfer(.started(let file)) = event { return file }
+                return nil
+            }
+            XCTAssertEqual(transfer.filename, file.lastPathComponent)
+            XCTAssertEqual(transfer.peer, "Host")
+            XCTAssertEqual(transfer.direction, .incoming)
+            let progress = try await guest.next { event -> Int? in
+                if case .transfer(.advanced(transfer.id, let bytes, _)) = event { return bytes }
+                return nil
+            }
+            XCTAssertGreaterThan(progress, 0)
+            XCTAssertLessThan(progress, transfer.size)
+            guest.submit(.clipboard(.cancelTransfer(transfer.id)))
+            _ = try await guest.next { event in
+                if case .transfer(.cancelled(transfer.id)) = event { return true }
+                return nil
+            }
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: guestInbox.path).isEmpty)
+            let text = ClipboardText(plain: "still connected")
+            host.submit(.clipboard(.share(.text(try text.encoded()))))
+            guard case .text(let data) = try await guest.clipboard(.paste) else {
+                return XCTFail("Missing next copy")
+            }
+            XCTAssertEqual(try ClipboardText(compressed: data), text)
         }
     }
 
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    private var desktop: URL { folder.appendingPathComponent("Desktop") }
+    private var guestInbox: URL { folder.appendingPathComponent("Guest/Desktop/MWB") }
+    private var hostInbox: URL { folder.appendingPathComponent("Host/Desktop/MWB") }
     private let hostID = MachineID(rawValue: 30567)
     private let guestID = MachineID(rawValue: 84401)
 
@@ -294,7 +337,7 @@ final class SharingTests: XCTestCase {
                 local: machine, key: host ? key : guestKey ?? key,
                 generated: host, seed: host ? "" : "127.0.0.1",
                 port: host ? base : base + 2, remotePort: host ? base + 2 : base,
-                loopbackOnly: true, desktop: desktop, staging: folder.appendingPathComponent("Paste"))
+                loopbackOnly: true, inbox: host ? hostInbox : guestInbox)
             return NetworkManager(config, layout: Layout([machine.name]))
         }
         return (
@@ -335,6 +378,7 @@ extension NetworkManager {
                     if let value = match(event) { return value }
                     if case .failure(let error) = event { throw SessionFailure.failed(error) }
                     if case .clipboardFailure(let error) = event { throw SessionFailure.failed(error) }
+                    if case .transfer(.failed(_, let error)) = event { throw SessionFailure.failed(error) }
                 }
                 throw SessionFailure.stopped
             }

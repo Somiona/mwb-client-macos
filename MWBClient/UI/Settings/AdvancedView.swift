@@ -53,7 +53,7 @@ struct AdvancedView: View {
                     .lineLimit(2...5)
                 }.disabled(coordinator.running)
                 Toggle("Block screen savers on other computers", isOn: $settings.options.blockScreenSaver)
-                Toggle("Show clipboard and connection notifications", isOn: $settings.options.showStatus)
+                Toggle("Show transfer, clipboard and connection notifications", isOn: $settings.options.showStatus)
                     .onChange(of: settings.options.showStatus) {
                         if settings.options.showStatus {
                             UNUserNotificationCenter.current().requestAuthorization(options: .alert) { _, _ in }

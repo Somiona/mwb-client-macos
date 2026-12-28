@@ -13,6 +13,7 @@ struct ConnectionView: View {
         Form {
             hostSection
             targetSection
+            inputWarning
             connections
             appBehavior
         }
@@ -118,6 +119,30 @@ struct ConnectionView: View {
         coordinator.connect(mode)
     }
 
+    @ViewBuilder private var inputWarning: some View {
+        switch coordinator.inputState {
+        case .needsAccessibility:
+            Section {
+                LabeledContent {
+                    Button("Open Accessibility Settings", action: InputCapture.openAccessibilitySettings)
+                } label: {
+                    Label("Allow keyboard and mouse access", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+        case .startFailed:
+            Section {
+                LabeledContent {
+                    Button("Retry") { coordinator.checkInputAccess(retry: true) }
+                } label: {
+                    Label("Input sharing failed to start", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+        case .active, .inactive: EmptyView()
+        }
+    }
+
     private var connections: some View {
         Section("Connections") {
             HStack {
@@ -132,11 +157,6 @@ struct ConnectionView: View {
             }
             if let warning = settings.storageWarning { Text(warning).foregroundStyle(.orange) }
             if let error = coordinator.errorMessage { Text(error).foregroundStyle(.red) }
-            if coordinator.connectionState == .connected && !coordinator.isSharingEnabled {
-                Button("Grant Accessibility to share keyboard and mouse") {
-                    InputCapture.showPermissionAlert()
-                }
-            }
             ForEach(coordinator.statuses.keys.sorted(), id: \.self) { name in
                 LabeledContent(name, value: coordinator.statuses[name] ?? "")
             }
@@ -151,8 +171,7 @@ struct ConnectionView: View {
             Toggle("Start at login", isOn: Binding(get: { settings.options.startAtLogin }, set: setLoginItem))
             if let loginError { Text(loginError).foregroundStyle(.red) }
             Toggle("Show in menu bar", isOn: $settings.options.showInMenuBar)
-            Toggle("Hide Dock icon", isOn: $settings.options.hideDockIcon).disabled(
-                !settings.options.showInMenuBar)
+            Toggle("Hide Dock icon", isOn: $settings.options.hideDockIcon)
             Toggle("Check for updates", isOn: $settings.options.checkForUpdates)
             if settings.options.checkForUpdates {
                 if let url = VersionChecker.shared.releaseURL,

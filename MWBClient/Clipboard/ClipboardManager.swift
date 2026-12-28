@@ -98,40 +98,40 @@ final class ClipboardManager {
     }
 
     func receive(_ content: ClipboardContent, action: ClipboardAction) {
+        guard action != .desktop, policy.permits(content.kind) else { return }
         delivery?.cancel()
-        delivery = Task {
-            do { try await apply(content, action: action) } catch { report(error.localizedDescription) }
+        switch content {
+        case .file(let url):
+            write(url as NSURL, announce: false)
+        case .image(let data):
+            guard NSImage(data: data) != nil else { return }
+            let item = NSPasteboardItem()
+            item.setData(data, forType: .png)
+            write(item)
+        case .text(let bytes):
+            let before = board.changeCount
+            delivery = Task {
+                let decoded = await Task.detached { try ClipboardText(compressed: bytes) }.result
+                guard !Task.isCancelled, before == board.changeCount else { return }
+                switch decoded {
+                case .failure(let error): report(error.localizedDescription)
+                case .success(let text):
+                    let item = NSPasteboardItem()
+                    if let plain = text.plain { item.setString(plain, forType: .string) }
+                    if let rtf = text.rtf { item.setData(Data(rtf.utf8), forType: .rtf) }
+                    if let html = text.html { item.setString(html, forType: .html) }
+                    write(item)
+                }
+            }
         }
     }
 
-    private func apply(_ content: ClipboardContent, action: ClipboardAction) async throws {
-        guard !Task.isCancelled else { return }
-        guard policy.permits(content.kind) else { return }
-        let item = NSPasteboardItem()
-        switch content {
-        case .file(let url):
-            if action == .desktop {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-                report("File received on Desktop")
-                return
-            }
-            item.setString(url.absoluteString, forType: .fileURL)
-        case .image(let data):
-            guard NSImage(data: data) != nil else { return }
-            item.setData(data, forType: .png)
-        case .text(let bytes):
-            let before = board.changeCount
-            let text = try await Task.detached { try ClipboardText(compressed: bytes) }.value
-            guard !Task.isCancelled, before == board.changeCount, policy.enabled else { return }
-            if let plain = text.plain { item.setString(plain, forType: .string) }
-            if let rtf = text.rtf { item.setData(Data(rtf.utf8), forType: .rtf) }
-            if let html = text.html { item.setString(html, forType: .html) }
-        }
+    private func write(_ item: NSPasteboardWriting, announce: Bool = true) {
         board.clearContents()
-        if board.writeObjects([item]) {
-            report("Clipboard received")
-        } else {
+        if !board.writeObjects([item]) {
             report("Unable to write the clipboard")
+        } else if announce {
+            report("Clipboard received")
         }
         observed = board.changeCount
     }
