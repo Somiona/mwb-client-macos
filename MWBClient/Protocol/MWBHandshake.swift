@@ -16,6 +16,7 @@ struct HandshakeHandler {
     private(set) var receivedChallengeCount = 0
     private(set) var sentAckCount = 0
     private(set) var adoptedMachineID: MachineID = .none
+    private var expectedOutboundAckPrefixes: [Data] = []
 
     /// Encodes a machine name to 32 bytes using ASCII-compatible encoding,
     /// matching Windows `ASCIIEncoding.ASCII.GetBytes()` behavior.
@@ -37,6 +38,32 @@ struct HandshakeHandler {
         state = .exchangingNoise
         receivedChallengeCount = 0
         sentAckCount = 0
+        expectedOutboundAckPrefixes.removeAll()
+    }
+
+    mutating func recordOutboundChallenge(_ packet: MWBPacket) {
+        var expected = Data(count: 16)
+        let challengeData = packet.data
+
+        for fieldOffset in [0, 4, 8, 12] {
+            let value = challengeData.withUnsafeBytes {
+                $0.loadUnaligned(fromByteOffset: fieldOffset, as: UInt32.self).littleEndian
+            }
+            let flipped = ~value
+            expected.withUnsafeMutableBytes {
+                $0.storeBytes(of: flipped.littleEndian, toByteOffset: fieldOffset, as: UInt32.self)
+            }
+        }
+
+        expectedOutboundAckPrefixes.append(expected)
+    }
+
+    mutating func validateOutboundAck(_ packet: MWBPacket) -> Bool {
+        guard packet.packageType == .handshakeAck else { return false }
+        let ackPrefix = Data(packet.data.prefix(16))
+        guard let index = expectedOutboundAckPrefixes.firstIndex(of: ackPrefix) else { return false }
+        expectedOutboundAckPrefixes.remove(at: index)
+        return true
     }
 
     mutating func receiveChallenge(_ packet: MWBPacket, localMachineName: String, localMachineID: MachineID) -> MWBPacket? {
@@ -96,6 +123,7 @@ struct HandshakeHandler {
         receivedChallengeCount = 0
         sentAckCount = 0
         adoptedMachineID = .none
+        expectedOutboundAckPrefixes.removeAll()
     }
 
     static func makeIdentityPacket(

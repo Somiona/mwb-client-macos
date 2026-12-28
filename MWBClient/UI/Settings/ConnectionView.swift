@@ -42,6 +42,19 @@ struct ConnectionView: View {
         }
       }
 
+      Section("Machine Identity") {
+        HStack {
+          Text("Machine Name")
+          Spacer()
+          Text(settings.machineName)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+        }
+        Text("This hostname is sent to the Windows machine and must be DNS-resolvable on your network. Copy it to configure the PowerToys machine matrix.")
+          .foregroundStyle(.secondary)
+          .font(.caption)
+      }
+
       Section("App Behavior") {
         Toggle("Auto-connect on launch", isOn: $settings.autoConnect)
         Toggle("Start at login", isOn: $settings.startAtLogin)

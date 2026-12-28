@@ -41,16 +41,9 @@ private enum SettingsDefault {
     static let crossingEdge: CrossingEdge = .right
 
     static var machineName: String {
-        let raw = Host.current().localizedName ?? "Mac"
-        return raw.unicodeScalars.map { scalar in
-            switch scalar.value {
-            case 0x2018, 0x2019: return "'"
-            case 0x201C, 0x201D: return "\""
-            case 0x2013, 0x2014: return "-"
-            default:
-                return scalar.value < 128 ? Character(scalar) : "?"
-            }
-        }.reduce(into: "") { $0.append($1) }
+        let raw = Host.current().name ?? Host.current().localizedName ?? "Mac"
+        let trimmed = raw.hasSuffix(".local") ? String(raw.dropLast(6)) : raw
+        return trimmed.trimmingCharacters(in: .whitespaces)
     }
     static let hideDockIcon = true
     static let autoConnect = false

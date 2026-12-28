@@ -84,6 +84,25 @@ final class MachinePoolTests: XCTestCase {
         XCTAssertFalse(pool.matrixOneRow)
     }
 
+    func testMatrixFlagsIgnoredUntilLastPacket() {
+        let pool = MachinePool(matrix: ["", "", "", ""])
+        pool.matrixCircle = false
+        pool.matrixOneRow = true
+
+        let earlyType = MatrixFlags.matrix | MatrixFlags.matrixSwapEnabled | MatrixFlags.twoRowFlag
+        pool.updateMachineMatrix(packetType: earlyType, src: MachineID(rawValue: 1), machineName: "A")
+        pool.updateMachineMatrix(packetType: MatrixFlags.matrix, src: MachineID(rawValue: 2), machineName: "B")
+        pool.updateMachineMatrix(packetType: MatrixFlags.matrix, src: MachineID(rawValue: 3), machineName: "C")
+
+        XCTAssertFalse(pool.matrixCircle)
+        XCTAssertTrue(pool.matrixOneRow)
+
+        pool.updateMachineMatrix(packetType: earlyType, src: MachineID(rawValue: 4), machineName: "D")
+
+        XCTAssertTrue(pool.matrixCircle)
+        XCTAssertFalse(pool.matrixOneRow)
+    }
+
     func testMatrixIndexIsOneBasedFromSrc() {
         let pool = MachinePool(matrix: ["_", "_", "_", "_"])
 

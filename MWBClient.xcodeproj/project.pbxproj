@@ -50,6 +50,7 @@
 		89A653556334EAF0D63BA872 /* MachinePool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43716A77A3EC0A53CFE489A2 /* MachinePool.swift */; };
 		8A12B0E405E18FB930D91923 /* MWBHandshake.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93F3D0296E0F76D9C47BD4AE /* MWBHandshake.swift */; };
 		93C6BFBF8C21BAD92CECFBA0 /* AppCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB048089A977A0BC32B0369B /* AppCoordinator.swift */; };
+		944C95642CC7A988072516A5 /* ServerListenerProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FF5A6A5FAE3C713A88AF831 /* ServerListenerProtocolTests.swift */; };
 		94CBC90F7D1E72C34D157BE6 /* MockEventSink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E53853262A1E9DB43D733C1 /* MockEventSink.swift */; };
 		97D6854FF5FF9739321AF909 /* ProtocolExtractor.csproj in Resources */ = {isa = PBXBuildFile; fileRef = 4BFCFBA88F96723652ED7FC3 /* ProtocolExtractor.csproj */; };
 		A74871FF060B77B321E529C2 /* MWBKeyboardData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59334291F885148BC161FCE2 /* MWBKeyboardData.swift */; };
@@ -86,6 +87,7 @@
 		085ADDFADFBF1882F0D20AE9 /* InputCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputCapture.swift; sourceTree = "<group>"; };
 		0B590DE1D1DA01D6B2357AE4 /* magic.bin */ = {isa = PBXFileReference; lastKnownFileType = archive.macbinary; path = magic.bin; sourceTree = "<group>"; };
 		0CEC0F96273BB180784C0505 /* ProtocolCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolCompatibilityTests.swift; sourceTree = "<group>"; };
+		0FF5A6A5FAE3C713A88AF831 /* ServerListenerProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerListenerProtocolTests.swift; sourceTree = "<group>"; };
 		13B891CA69B4D7427528E869 /* PowerManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerManager.swift; sourceTree = "<group>"; };
 		15531B7A6626F2D04E44BF21 /* VersionChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionChecker.swift; sourceTree = "<group>"; };
 		2B622ECD0A5D76C6DD2FDBC9 /* ConnectionStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionStateTests.swift; sourceTree = "<group>"; };
@@ -206,6 +208,7 @@
 				ADB3C9DAEF8AA27C09D7C1F3 /* NetworkIntegrationTests.swift */,
 				6E98C9EA00CA537542EE9799 /* ProtocolBinaryTests.swift */,
 				0CEC0F96273BB180784C0505 /* ProtocolCompatibilityTests.swift */,
+				0FF5A6A5FAE3C713A88AF831 /* ServerListenerProtocolTests.swift */,
 			);
 			path = MWBClientTests;
 			sourceTree = "<group>";
@@ -237,9 +240,18 @@
 			path = Persistence;
 			sourceTree = "<group>";
 		};
+		66CB80A9C3A4D9BE272B9AC6 /* bin */ = {
+			isa = PBXGroup;
+			children = (
+				EC4F41EC1497DC1D78EF1CA1 /* Debug */,
+			);
+			path = bin;
+			sourceTree = "<group>";
+		};
 		69BFFB4E5D6E95CC759E82D3 /* Fixtures */ = {
 			isa = PBXGroup;
 			children = (
+				66CB80A9C3A4D9BE272B9AC6 /* bin */,
 				A3CF15F6F4BF38FE160BAE62 /* generate_fixtures.sh */,
 				C5AACCF218BC814F6EAE9777 /* handshake.bin */,
 				B58B798501345A1CAF214312 /* key.bin */,
@@ -375,6 +387,21 @@
 			path = UI;
 			sourceTree = "<group>";
 		};
+		E34CE996531EAEC643F1A121 /* net10.0 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = net10.0;
+			sourceTree = "<group>";
+		};
+		EC4F41EC1497DC1D78EF1CA1 /* Debug */ = {
+			isa = PBXGroup;
+			children = (
+				E34CE996531EAEC643F1A121 /* net10.0 */,
+			);
+			path = Debug;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -498,6 +525,7 @@
 				3105D04053C137A00417F915 /* NetworkIntegrationTests.swift in Sources */,
 				B2929940AD3A62597ADCDFC6 /* ProtocolBinaryTests.swift in Sources */,
 				C73329BC2DD49CA44BAF2DBF /* ProtocolCompatibilityTests.swift in Sources */,
+				944C95642CC7A988072516A5 /* ServerListenerProtocolTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

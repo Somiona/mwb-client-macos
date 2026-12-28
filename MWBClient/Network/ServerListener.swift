@@ -381,6 +381,8 @@ actor ServerListener {
             fullData.replaceSubrange(16..<48, with: nameData)
             challenge.data = fullData
 
+            handler.recordOutboundChallenge(challenge)
+
             challenge.setMagic(magicHash)
             _ = challenge.computeChecksum()
 
@@ -478,7 +480,13 @@ actor ServerListener {
             return true
 
         case .handshakeAck:
-            // Received response to our challenge: mark as trusted and store remote ID
+            // Received response to our challenge: trust only if Machine1-4 match a flipped challenge.
+            guard handler.validateOutboundAck(packet) else {
+                mwbWarning(MWBLog.network,"ServerListener: invalid handshakeAck challenge response; closing connection")
+                connection.cancel()
+                return true
+            }
+
             let remoteName = packet.machineName
             let validateIP = await MainActor.run { settings.validateRemoteIP }
             
@@ -495,26 +503,39 @@ actor ServerListener {
             return true
 
         case .heartbeat, .heartbeatEx, .heartbeatExL2, .heartbeatExL3:
-            // Key agreement protocol: respond with the appropriate next level
-            respondToHeartbeat(packet, connection: connection, crypto: crypto, magicHash: magicHash, machineID: handler.adoptedMachineID)
+            let hbName = packet.machineName
+            if !hbName.trimmingCharacters(in: .whitespaces).isEmpty {
+                _ = MachinePool.shared.learnMachine(hbName)
+                _ = MachinePool.shared.tryUpdateMachineID(name: hbName, id: packet.src, updateTimestamp: true)
+            }
+            respondToHeartbeat(packet, connection: connection, crypto: crypto, magicHash: magicHash, machineID: localMachineID)
             return true
 
         case .awake:
             // Prevent display sleep as requested by remote activity
             await PowerManager.shared.poke()
-            // Respond as if it were a standard heartbeat for protocol flow
-            respondToHeartbeat(packet, connection: connection, crypto: crypto, magicHash: magicHash, machineID: handler.adoptedMachineID)
             return true
 
         case .explorerDragDrop:
+            let source = packet.src
             Task { @MainActor in
-                DragDropManager.shared.handleExplorerDragDropRequest()
+                DragDropManager.shared.handleExplorerDragDropRequest(from: source)
             }
             return true
             
         case .clipboardDragDrop:
+            onClipboard?(packet)
+            return true
+
+        case .clipboardDragDropOperation:
             Task { @MainActor in
                 DragDropManager.shared.handleRemoteDragAnnounced()
+            }
+            return true
+
+        case .clipboardDragDropEnd:
+            Task { @MainActor in
+                DragDropManager.shared.handleRemoteDragEnded()
             }
             return true
 
@@ -544,10 +565,25 @@ actor ServerListener {
     // MARK: Heartbeat Response
 
     /// Respond to heartbeat types according to the key agreement protocol:
-    /// - heartbeat (20): echo as heartbeatExL2 (52) for compatibility
+    /// - heartbeat (20): ordinary liveness update, no response
     /// - heartbeatEx (51): respond with heartbeatExL2 (52)
     /// - heartbeatExL2 (52): respond with heartbeatExL3 (53)
     /// - heartbeatExL3 (53): key agreement complete, no response needed
+    static func heartbeatResponseType(for type: PackageType) -> PackageType? {
+        switch type {
+        case .heartbeat:
+            return nil
+        case .heartbeatEx:
+            return .heartbeatExL2
+        case .heartbeatExL2:
+            return .heartbeatExL3
+        case .heartbeatExL3:
+            return nil
+        default:
+            return nil
+        }
+    }
+
     private func respondToHeartbeat(
         _ packet: MWBPacket,
         connection: NWConnection,
@@ -556,21 +592,14 @@ actor ServerListener {
         machineID: MachineID
     ) {
         guard let type = packet.packageType else { return }
-
-        let responseType: PackageType
-        switch type {
-        case .heartbeat, .heartbeatEx:
-            responseType = .heartbeatExL2
-            mwbInfo(MWBLog.network,"ServerListener: received heartbeat type \(type.rawValue), sending heartbeatExL2")
-        case .heartbeatExL2:
-            responseType = .heartbeatExL3
-            mwbInfo(MWBLog.network,"ServerListener: received heartbeatExL2, sending heartbeatExL3")
-        case .heartbeatExL3:
-            mwbInfo(MWBLog.network,"ServerListener: received heartbeatExL3, key agreement complete")
-            return
-        default:
+        guard let responseType = Self.heartbeatResponseType(for: type) else {
+            if type == .heartbeatExL3 {
+                mwbInfo(MWBLog.network,"ServerListener: received heartbeatExL3, key agreement complete")
+            }
             return
         }
+
+        mwbInfo(MWBLog.network,"ServerListener: received heartbeat type \(type.rawValue), sending \(responseType.rawValue)")
 
         var response = MWBPacket()
         response.type = responseType.rawValue
@@ -632,7 +661,7 @@ actor ServerListener {
             }
 
         case .clipboard, .clipboardText, .clipboardImage, .clipboardDataEnd,
-             .clipboardAsk, .clipboardPush, .clipboardDragDrop, .clipboardDragDropEnd:
+             .clipboardAsk, .clipboardPush, .clipboardDragDrop, .clipboardDragDropOperation, .clipboardDragDropEnd:
             onClipboard?(packet)
 
         case .byeBye:

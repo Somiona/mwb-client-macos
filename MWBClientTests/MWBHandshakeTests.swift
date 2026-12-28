@@ -26,6 +26,45 @@ final class MWBHandshakeTests: XCTestCase {
         }
     }
 
+    func testOutboundAckValidationAcceptsMatchingFlippedChallenge() {
+        var handler = HandshakeHandler()
+        handler.start()
+
+        var challenge = MWBPacket()
+        challenge.type = PackageType.handshake.rawValue
+        challenge.setDataUInt32(0x01020304, at: 0)
+        challenge.setDataUInt32(0x11121314, at: 4)
+        challenge.setDataUInt32(0x21222324, at: 8)
+        challenge.setDataUInt32(0x31323334, at: 12)
+
+        handler.recordOutboundChallenge(challenge)
+
+        var ack = MWBPacket()
+        ack.type = PackageType.handshakeAck.rawValue
+        for offset in [0, 4, 8, 12] {
+            ack.setDataUInt32(~challenge.dataUInt32(at: offset), at: offset)
+        }
+
+        XCTAssertTrue(handler.validateOutboundAck(ack))
+        XCTAssertFalse(handler.validateOutboundAck(ack), "matching ACK is consumed after validation")
+    }
+
+    func testOutboundAckValidationRejectsUnmatchedAck() {
+        var handler = HandshakeHandler()
+        handler.start()
+
+        var challenge = MWBPacket()
+        challenge.type = PackageType.handshake.rawValue
+        challenge.setDataUInt32(0x01020304, at: 0)
+        handler.recordOutboundChallenge(challenge)
+
+        var ack = MWBPacket()
+        ack.type = PackageType.handshakeAck.rawValue
+        ack.setDataUInt32(0x01020304, at: 0)
+
+        XCTAssertFalse(handler.validateOutboundAck(ack))
+    }
+
     func testEncodeMachineName() {
         // "Test"
         let data1 = HandshakeHandler.encodeMachineName("Test")

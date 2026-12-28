@@ -62,9 +62,11 @@ final class MachinePool: @unchecked Sendable {
             
             state.machineMatrix[index] = machineName
             
-            // Extract flags from any matrix packet (PowerToys behavior)
-            state.matrixCircle = (packetType & MatrixFlags.matrixSwapEnabled) != 0
-            state.matrixOneRow = (packetType & MatrixFlags.twoRowFlag) == 0
+            // PowerToys commits layout flags only on the final matrix packet (Src == 4).
+            if src.rawValue == UInt32(Self.maxMachines) {
+                state.matrixCircle = (packetType & MatrixFlags.matrixSwapEnabled) != 0
+                state.matrixOneRow = (packetType & MatrixFlags.twoRowFlag) == 0
+            }
             
             let circle = state.matrixCircle
             let oneRow = state.matrixOneRow

@@ -87,9 +87,10 @@ final class AppCoordinator {
     }
 
     private func setupDragDrop() {
-        DragDropManager.shared.setDragDetectedCallback { [weak self] _ in
+        DragDropManager.shared.setDragDetectedCallback { [weak self] path, destination in
             Task { @MainActor [weak self] in
-                self?.sendClipboardDragDrop()
+                await self?.clipboardManager?.setLastDragDropFile(path)
+                self?.sendClipboardDragDrop(destination: destination)
             }
         }
         
@@ -129,6 +130,9 @@ final class AppCoordinator {
 
         let cm = ClipboardManager(
             machineID: machineID,
+            remoteHost: host,
+            securityKey: securityKey,
+            localMachineName: machineName,
             syncText: settings.syncText,
             syncImages: settings.syncImages,
             syncFiles: settings.syncFiles
@@ -643,13 +647,13 @@ final class AppCoordinator {
         let landing = remoteLandingPosition(for: info.edge, virtualX: info.virtualPosition.x, virtualY: info.virtualPosition.y)
         inputCapture.setVirtualPosition(x: landing.x, y: landing.y, crossingEdge: info.edge)
 
-        // Send NextMachine packet so Windows knows to hand off control.
-        // The coordinates represent where the cursor should appear on the remote.
         sendNextMachine(
             targetMachineID: MWBConstants.broadcastDestination,
             x: landing.x,
             y: landing.y
         )
+
+        sendMachineSwitchedIfClipboardPending()
     }
 
     /// Computes the cursor position (in MWB virtual coords 0-65535) on the remote
@@ -788,6 +792,12 @@ final class AppCoordinator {
     private func sendNextMachine(targetMachineID: MachineID, x: Int32, y: Int32) {
         guard let nm = networkManager else { return }
 
+        let windowsID = MachinePool.shared.resolveID(windowsMachineName)
+        guard windowsID != .none else {
+            mwbWarning(MWBLog.coordinator, "Cannot resolve Windows machine ID from name '\(windowsMachineName)', skipping NextMachine")
+            return
+        }
+
         var packet = MWBPacket()
         packet.type = PackageType.nextMachine.rawValue
         packet.src = localMachineID
@@ -796,11 +806,39 @@ final class AppCoordinator {
         var mouseData = MouseData()
         mouseData.x = x
         mouseData.y = y
-        mouseData.wheelDelta = Int32(bitPattern: localMachineID.rawValue)
+        mouseData.wheelDelta = Int32(bitPattern: windowsID.rawValue)
         mouseData.write(to: &packet)
 
         Task {
             await nm.sendPacket(packet)
+        }
+
+        var operation = MWBPacket()
+        operation.type = PackageType.clipboardDragDropOperation.rawValue
+        operation.src = localMachineID
+        operation.des = MWBConstants.broadcastDestination
+
+        Task {
+            await nm.sendPacket(operation)
+        }
+    }
+
+    private func sendMachineSwitchedIfClipboardPending() {
+        guard let nm = networkManager else { return }
+        guard let cm = clipboardManager else { return }
+
+        Task {
+            guard await cm.hasPendingOutboundFile else { return }
+
+            let allMachines = MachinePool.shared.listAllMachines()
+            for machine in allMachines {
+                guard machine.id != .none, machine.id != localMachineID else { continue }
+                var packet = MWBPacket()
+                packet.type = PackageType.machineSwitched.rawValue
+                packet.src = localMachineID
+                packet.des = machine.id
+                await nm.sendPacket(packet)
+            }
         }
     }
 
@@ -817,7 +855,7 @@ final class AppCoordinator {
         }
     }
     
-    private func sendClipboardDragDrop() {
+    private func sendClipboardDragDrop(destination: MachineID?) {
         guard let nm = networkManager else { return }
         
         var packet = MWBPacket()
@@ -827,6 +865,17 @@ final class AppCoordinator {
         
         Task {
             await nm.sendPacket(packet)
+        }
+
+        guard let destination else { return }
+
+        var operation = MWBPacket()
+        operation.type = PackageType.clipboardDragDropOperation.rawValue
+        operation.src = localMachineID
+        operation.des = destination
+
+        Task {
+            await nm.sendPacket(operation)
         }
     }
 

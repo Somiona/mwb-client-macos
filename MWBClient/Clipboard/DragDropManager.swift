@@ -18,6 +18,7 @@ final class DragDropManager: NSObject, NSDraggingDestination {
     private var isDropping = false
     private var mouseDown = false
     private var lastDragFile: String?
+    private var dropMachineID: MachineID?
     
     private override init() {
         super.init()
@@ -65,7 +66,8 @@ final class DragDropManager: NSObject, NSDraggingDestination {
     
     /// Called when receiving ExplorerDragDrop (Type 72) from remote.
     /// Remote is asking if we are currently dragging a file.
-    func handleExplorerDragDropRequest() {
+    func handleExplorerDragDropRequest(from machineID: MachineID) {
+        dropMachineID = machineID
         guard mouseDown else { return }
         
         // Show the invisible window under the cursor to catch the drag
@@ -95,14 +97,14 @@ final class DragDropManager: NSObject, NSDraggingDestination {
         return []
     }
     
-    private var onDragDetected: ((String) -> Void)?
-    func setDragDetectedCallback(_ callback: @escaping (String) -> Void) {
+    private var onDragDetected: ((String, MachineID?) -> Void)?
+    func setDragDetectedCallback(_ callback: @escaping (String, MachineID?) -> Void) {
         self.onDragDetected = callback
     }
     
     private func notifyDragDetected(path: String) {
         isDragging = true
-        onDragDetected?(path)
+        onDragDetected?(path, dropMachineID)
     }
     
     /// Called when receiving ClipboardDragDrop (Type 70) from remote.
@@ -111,6 +113,14 @@ final class DragDropManager: NSObject, NSDraggingDestination {
         isDropping = true
         logger.info("Remote drag announced, entering drop mode")
         // In drop mode, we wait for MouseUp to trigger the pull
+    }
+
+    /// Called when receiving ClipboardDragDropEnd (Type 71) from remote.
+    func handleRemoteDragEnded() {
+        isDropping = false
+        isDragging = false
+        dropMachineID = nil
+        logger.info("Remote drag ended")
     }
     
     /// Called when the remote mouse button is released on the Mac.

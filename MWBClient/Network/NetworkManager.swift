@@ -572,7 +572,10 @@ actor NetworkManager {
             // Remote generated a new key - acknowledge with Heartbeat_ex_l2
             let nameBytes = packet.data[16..<48]
             if let name = String(data: Data(nameBytes), encoding: .ascii) {
-                connectedMachineName = name.trimmingCharacters(in: .whitespaces)
+                let trimmed = name.trimmingCharacters(in: .whitespaces)
+                connectedMachineName = trimmed
+                _ = MachinePool.shared.learnMachine(trimmed)
+                _ = MachinePool.shared.tryUpdateMachineID(name: trimmed, id: packet.src, updateTimestamp: true)
             }
             mwbDebug(MWBLog.network, "Received Heartbeat_ex from remote, sending Heartbeat_ex_l2")
             var l2 = MWBPacket()
@@ -606,7 +609,16 @@ actor NetworkManager {
             }
 
         case .clipboard, .clipboardText, .clipboardImage, .clipboardDataEnd,
-             .clipboardAsk, .clipboardPush, .clipboardDragDrop, .clipboardDragDropEnd:
+             .clipboardAsk, .clipboardPush, .clipboardDragDrop, .clipboardDragDropOperation, .clipboardDragDropEnd:
+            if type == .clipboardDragDropOperation {
+                Task { @MainActor in
+                    DragDropManager.shared.handleRemoteDragAnnounced()
+                }
+            } else if type == .clipboardDragDropEnd {
+                Task { @MainActor in
+                    DragDropManager.shared.handleRemoteDragEnded()
+                }
+            }
             onClipboard?(packet)
 
         case .heartbeat:
@@ -826,6 +838,8 @@ extension NWConnection {
             self.receive(minimumIncompleteLength: minimumIncompleteLength, maximumLength: maximumLength) { data, _, isComplete, error in
                 if let error {
                     continuation.resume(throwing: error)
+                } else if let data, !data.isEmpty {
+                    continuation.resume(returning: data)
                 } else if isComplete {
                     continuation.resume(returning: nil)
                 } else {

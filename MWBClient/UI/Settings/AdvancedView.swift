@@ -7,19 +7,6 @@ struct AdvancedView: View {
     @Bindable var settings = settings
 
     Form {
-      Section("Machine") {
-        HStack {
-          TextField("Machine Name", text: $settings.machineName)
-            .textFieldStyle(.roundedBorder)
-            .textContentType(.none)
-            .autocorrectionDisabled()
-        }
-
-        Text("This name is displayed to the connected Windows machine.")
-          .foregroundStyle(.secondary)
-          .font(.caption)
-      }
-
       Section("Advanced Mouse Settings") {
         VStack(alignment: .leading, spacing: 4) {
           Toggle("Move mouse relatively", isOn: $settings.moveMouseRelatively)
