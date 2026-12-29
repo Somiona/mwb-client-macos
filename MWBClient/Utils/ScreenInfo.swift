@@ -94,6 +94,26 @@ struct Desktop: Equatable, Sendable {
         return blockCorners && displays.contains(where: { $0.nearCorner(point) }) ? nil : edge
     }
 
+    static let fileDropSide: CGFloat = 64
+
+    // Finder can travel a long way along the edge before AppKit orders the
+    // destination window front. Cover just the edge of the departure display.
+    func dragInspectionFrame(at point: CGPoint, crossing edge: Edge) -> CGRect? {
+        guard let screen = displays.first(where: { $0.contains(point) }) else { return nil }
+        var strip = screen
+        switch edge {
+        case .left, .right:
+            strip.size.width = min(Self.fileDropSide, screen.width)
+            if edge == .right { strip.origin.x = screen.maxX - strip.width }
+            strip = strip.insetBy(dx: 0, dy: CGRect.cornerInset)
+        case .top, .bottom:
+            strip.size.height = min(Self.fileDropSide, screen.height)
+            if edge == .bottom { strip.origin.y = screen.maxY - strip.height }
+            strip = strip.insetBy(dx: CGRect.cornerInset, dy: 0)
+        }
+        return strip.contains(point) ? strip : nil
+    }
+
     func virtualPixel(_ point: CGPoint) -> CGPoint {
         CGPoint(
             x: primary.minX + point.x * primary.width / 65535,
@@ -120,6 +140,8 @@ struct Desktop: Equatable, Sendable {
 }
 
 extension CGRect {
+    fileprivate static let cornerInset: CGFloat = 100
+
     fileprivate func boundary(at point: CGPoint) -> Edge? {
         if point.x < minX + 1 { return .left }
         if point.x >= maxX - 1 { return .right }
@@ -129,8 +151,8 @@ extension CGRect {
     }
 
     fileprivate func nearCorner(_ point: CGPoint) -> Bool {
-        min(abs(point.x - minX), abs(point.x - maxX)) < 100
-            && min(abs(point.y - minY), abs(point.y - maxY)) < 100
+        min(abs(point.x - minX), abs(point.x - maxX)) < Self.cornerInset
+            && min(abs(point.y - minY), abs(point.y - maxY)) < Self.cornerInset
     }
 }
 

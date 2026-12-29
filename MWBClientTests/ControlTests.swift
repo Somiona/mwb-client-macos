@@ -38,6 +38,26 @@ final class ControlTests: XCTestCase {
         XCTAssertNil(routing.crossing(at: CGPoint(x: -1440, y: 15), blockCorners: true))
     }
 
+    func testFileInspectionUsesOnlyTheDepartureDisplayAndLeavesCornersFree() throws {
+        let main = CGRect(x: 0, y: 0, width: 1600, height: 900)
+        let left = CGRect(x: -1200, y: -300, width: 1200, height: 1500)
+        let desktop = Desktop(displays: [main, left])
+        let cases: [(Edge, CGPoint, CGRect)] = [
+            (.left, .init(x: -1200, y: 300), .init(x: -1200, y: -200, width: 64, height: 1300)),
+            (.right, .init(x: 1599, y: 350), .init(x: 1536, y: 100, width: 64, height: 700)),
+            (.top, .init(x: -800, y: -300), .init(x: -1100, y: -300, width: 1000, height: 64)),
+            (.bottom, .init(x: -400, y: 1199), .init(x: -1100, y: 1136, width: 1000, height: 64)),
+        ]
+        for (edge, point, expected) in cases {
+            let frame = try XCTUnwrap(desktop.dragInspectionFrame(at: point, crossing: edge))
+            XCTAssertEqual(frame, expected)
+            XCTAssertTrue(frame.contains(point))
+        }
+        XCTAssertNil(desktop.dragInspectionFrame(at: .init(x: 1599, y: 910), crossing: .right))
+        XCTAssertNil(desktop.dragInspectionFrame(at: .init(x: -1180, y: -300), crossing: .top))
+        XCTAssertNil(desktop.dragInspectionFrame(at: .init(x: 1599, y: 860), crossing: .right))
+    }
+
     func testRelativeModeSupportsClickScrollAndSideButtonsWithoutMovingThePointer() {
         let desktop = Desktop(displays: [CGRect(x: 0, y: 0, width: 1920, height: 1080)])
         func event(_ message: UInt32, _ wheel: Int32 = 0) -> PointerAction? {

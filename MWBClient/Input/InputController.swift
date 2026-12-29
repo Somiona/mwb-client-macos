@@ -147,7 +147,8 @@ final class InputController {
                 if router.withLock({ $0.route.generation == visit }) { switched(target) }
             case .press: drag.press()
             case .inspect(let target, let request):
-                drag.inspect(for: target) { [weak self] file in
+                guard let frame = router.withLock({ $0.inspectionFrame(for: request) }) else { continue }
+                drag.inspect(for: target, in: frame) { [weak self] file in
                     guard let self else { return false }
                     let accepted = router.withLock { $0.inspected(file, for: target, request: request) }
                     // Let draggingEntered finish before moving its destination panel.

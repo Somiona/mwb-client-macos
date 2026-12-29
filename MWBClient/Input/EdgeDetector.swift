@@ -22,9 +22,11 @@ struct EdgeDetector: Sendable {
 
     var remote: Bool { destination != local.id && destination != .all }
 
-    mutating func select(_ id: MachineID, at position: CGPoint, now: ContinuousClock.Instant) {
+    func departureGain(at now: ContinuousClock.Instant) -> CGFloat { motion.localGain(at: now) }
+
+    mutating func select(_ id: MachineID, at position: CGPoint, gain: CGFloat? = nil, now: ContinuousClock.Instant) {
         contact.cancel()
-        motion.beginVisit(leavingMac: !remote, now: now)
+        motion.beginVisit(departureGain: remote ? nil : gain ?? departureGain(at: now))
         destination = id
         location = position.clamped
         entered = now

@@ -35,20 +35,22 @@ struct PointerMotion: Sendable {
     private(set) var lastLocal: CGPoint?
     static let confirmation: Duration = .milliseconds(10)
 
-    mutating func beginVisit(leavingMac: Bool, now: ContinuousClock.Instant) {
-        // Learn the user's points per device count only while the cursor is
-        // free. While parked, cursor deltas can include the whole warp.
-        if leavingMac {
-            var sum: CGFloat = 0
-            var count = 0
-            for sample in history where now - sample.time < .milliseconds(100) {
-                if let scale = sample.gain {
-                    sum += scale
-                    count += 1
-                }
+    // Learn points per device count while the cursor is free. While parked,
+    // cursor deltas can include the whole warp.
+    func localGain(at now: ContinuousClock.Instant) -> CGFloat {
+        var sum: CGFloat = 0
+        var count = 0
+        for sample in history where now - sample.time < .milliseconds(100) {
+            if let scale = sample.gain {
+                sum += scale
+                count += 1
             }
-            gain = count == 0 ? 1 : sum / CGFloat(count)
         }
+        return count == 0 ? 1 : sum / CGFloat(count)
+    }
+
+    mutating func beginVisit(departureGain: CGFloat?) {
+        if let departureGain { gain = departureGain }
         clearHistory()
         lastLocal = nil
     }

@@ -8,9 +8,14 @@ import os
 enum PointerBenchmark {
     // One device count advances one pixel on this virtual desktop. The echo
     // can then be matched to the latest sample even when moves coalesce.
-    static let origin = CGPoint(x: 8192, y: 32768)
     static let width = 8192
     static let clickPeriod = 10
+
+    enum Gesture: Sendable {
+        case clicks, pointer, file, backgroundFile
+
+        var dragging: Bool { self == .file || self == .backgroundFile }
+    }
 
     @MainActor
     static func main() async throws {
@@ -27,6 +32,9 @@ enum PointerBenchmark {
             if case .failure(let error) = event { fatalError(error) }
             guard case .peers(let peers, _) = event, let peer = peers.first else { continue }
             try await run(node, peer, "warmup", hz: 1000, count: 500)
+            for gesture in [Gesture.pointer, .file, .backgroundFile] {
+                try await run(node, peer, "\(gesture)-1000Hz", hz: 1000, count: 1500, relative: false, gesture: gesture)
+            }
             try await run(node, peer, "absolute-1000Hz", hz: 1000, count: 2000, relative: false)
             try await run(node, peer, "relative-1000Hz", hz: 1000, count: 2000)
             try await run(node, peer, "relative-4000Hz", hz: 4000, count: 5000)
@@ -37,10 +45,33 @@ enum PointerBenchmark {
         throw WireError.closed
     }
 
+    private static func crossEdge(_ gesture: Gesture, input: inout InputRouter, to peer: MachineID) throws {
+        func send(_ type: CGEventType, x: Int, dx: Int64 = 0, expecting expected: InputDisposition = .pass) {
+            let event = CGEvent(
+                mouseEventSource: nil, mouseType: type, mouseCursorPosition: CGPoint(x: x, y: 540), mouseButton: .left)!
+            event.setIntegerValueField(.mouseEventDeltaX, value: dx)
+            event.setIntegerValueField(.eventUnacceleratedPointerMovementX, value: dx)
+            let result = input.physical(CapturedInput(type, event))
+            precondition(result == expected)
+        }
+        let type: CGEventType = gesture.dragging ? .leftMouseDragged : .mouseMoved
+        if gesture.dragging { send(.leftMouseDown, x: width - 5) }
+        send(type, x: width - 5, dx: 2)
+        send(type, x: width - 1, dx: 8, expecting: gesture.dragging ? .pass : .consume)
+        guard gesture.dragging else { return }
+        // Confirm a real file offer without touching Finder or the system pasteboard.
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let offer = try FileOffer(url)
+        let accepted = input.inspected(offer, for: peer, request: input.inspectionID)
+        precondition(accepted)
+    }
+
     @MainActor
     static func run(
         _ node: NetworkManager, _ peer: Machine, _ name: String, hz: Int, count: Int,
-        relative: Bool = true, copying: Bool = false
+        relative: Bool = true, copying: Bool = false, gesture: Gesture = .clicks
     ) async throws {
         var options = Preferences()
         options.name = node.config.local.name
@@ -51,12 +82,19 @@ enum PointerBenchmark {
         let parking = CursorLock(position: { nil }, warp: { _ in })
         var input = InputRouter(options: options, desktop: desktop, cursorLock: parking, submit: { node.submit($0) })
         input.update([peer], layout: options.layout)
-        input.switchTo(peer.id, at: origin)
-        for case .capture(let point) in input.takeActions() { parking.setDetached(true, at: point) }
+        if gesture == .clicks {
+            input.switchTo(peer.id, at: CGPoint(x: 8192, y: 32768))
+        } else {
+            try crossEdge(gesture, input: &input, to: peer.id)
+        }
+        let origin = CGPoint(x: Int(input.route.location.x), y: Int(input.route.location.y))
+        for case .capture(let point) in input.takeActions() {
+            parking.setDetached(gesture != .backgroundFile, at: point)
+        }
         defer { parking.cancel() }
         let router = OSAllocatedUnfairLock(initialState: input)
         let image = copying ? Data(repeating: 0x41, count: ClipboardCodec.inlineLimit) : nil
-        async let samples = replay(router, node: node, count: count, hz: hz, image: image)
+        async let samples = replay(router, node: node, count: count, hz: hz, image: image, gesture: gesture)
 
         var index = 0
         var received = [(Int, UInt64)](), clicks = [UInt64]()
@@ -79,6 +117,10 @@ enum PointerBenchmark {
                 }
                 precondition(index > previous && index <= count)
                 received.append((index, stamp))
+                if gesture == .pointer && index == count { break }
+            } else if gesture.dragging {
+                precondition(data.wmMessage == .lButtonUp && index == count)
+                break
             } else {
                 precondition(data.wmMessage == expected[clicks.count % expected.count])
                 precondition(index == (clicks.count / 2 + 1) * clickPeriod)
@@ -96,17 +138,23 @@ enum PointerBenchmark {
             for index in waits.count..<last { waits.append(stamp - moves[index]) }
         }
         report(name, "move", waits, echoed: received.count)
-        report(name, "button", zip(clicks, buttons).map { $0 - $1 }, echoed: clicks.count)
+        if gesture == .clicks {
+            report(name, "button", zip(clicks, buttons).map { $0 - $1 }, echoed: clicks.count)
+        } else if received.count > 1 {
+            let gaps = zip(received, received.dropFirst()).map { $1.1 - $0.1 }
+            report(name, "echo-gap", gaps, echoed: gaps.count)
+        }
     }
 
     // Match TapWorker's thread priority. Blocking for the next synthetic event
     // must not occupy an executor thread needed by the sender or receiver.
     private static func replay(
-        _ router: OSAllocatedUnfairLock<InputRouter>, node: NetworkManager, count: Int, hz: Int, image: Data?
+        _ router: OSAllocatedUnfairLock<InputRouter>, node: NetworkManager, count: Int, hz: Int, image: Data?,
+        gesture: Gesture
     ) async -> ([UInt64], [UInt64]) {
         await withCheckedContinuation { result in
             let thread = Thread {
-                result.resume(returning: generate(router, node: node, count: count, hz: hz, image: image))
+                result.resume(returning: generate(router, node: node, count: count, hz: hz, image: image, gesture: gesture))
             }
             thread.qualityOfService = .userInteractive
             thread.start()
@@ -114,12 +162,13 @@ enum PointerBenchmark {
     }
 
     private static func generate(
-        _ router: OSAllocatedUnfairLock<InputRouter>, node: NetworkManager, count: Int, hz: Int, image: Data?
+        _ router: OSAllocatedUnfairLock<InputRouter>, node: NetworkManager, count: Int, hz: Int, image: Data?,
+        gesture: Gesture
     ) -> ([UInt64], [UInt64]) {
         func event(_ type: CGEventType, _ button: CGMouseButton) -> CGEvent {
             CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero, mouseButton: button)!
         }
-        let move = event(.mouseMoved, .left)
+        let move = event(gesture.dragging ? .leftMouseDragged : .mouseMoved, .left)
         let left = (event(.leftMouseDown, .left), event(.leftMouseUp, .left))
         let right = (event(.rightMouseDown, .right), event(.rightMouseUp, .right))
         move.setIntegerValueField(.eventUnacceleratedPointerMovementX, value: 1)
@@ -135,7 +184,11 @@ enum PointerBenchmark {
                 if !state.actions.isEmpty { _ = state.takeActions() }
                 return decision
             }
-            precondition(result == .consume)
+            if gesture.dragging && event.type == .leftMouseUp {
+                guard case .finishDrag = result else { preconditionFailure("Missing native release") }
+            } else {
+                precondition(result == .consume)
+            }
         }
         let start = now()
         for index in 1...count {
@@ -145,7 +198,7 @@ enum PointerBenchmark {
             if let image, index % 400 == 100 { node.submit(.clipboard(.share(.image(image)))) }
             moves.append(now())
             send(move)
-            if index.isMultiple(of: clickPeriod) {
+            if gesture == .clicks && index.isMultiple(of: clickPeriod) {
                 let (down, up) = (index / clickPeriod).isMultiple(of: 2) ? left : right
                 buttons.append(now())
                 send(down)
@@ -153,6 +206,7 @@ enum PointerBenchmark {
                 send(up)
             }
         }
+        if gesture.dragging { send(left.1) }
         return (moves, buttons)
     }
 

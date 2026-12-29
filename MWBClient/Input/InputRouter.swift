@@ -28,10 +28,17 @@ enum InputAction: Sendable {
 }
 
 struct InputRouter: Sendable {
+    private struct Inspection {
+        let target: MachineID
+        let edge: Edge
+        let frame: CGRect
+        let gain: CGFloat
+    }
+
     private enum Drag {
         case idle
         case local
-        case inspecting(MachineID, CGPoint, CGPoint, Edge)
+        case inspecting(Inspection)
         case localOnly
         case file(FileOffer)
         case remote(MachineID, offered: Bool)
@@ -114,8 +121,8 @@ struct InputRouter: Sendable {
         route.layout = resolved
         let online = route.layout.slots
         if route.remote && !online.contains(route.destination) { restore() }
-        if case .inspecting(let target, _, _, let edge) = drag,
-            resolved.neighbor(of: local, toward: edge) != target
+        if case .inspecting(let pending) = drag,
+            resolved.neighbor(of: local, toward: pending.edge) != pending.target
         {
             cancelDrag()
         }
@@ -223,6 +230,11 @@ struct InputRouter: Sendable {
 
     // MARK: - File drag handoff
 
+    func inspectionFrame(for request: UInt64) -> CGRect? {
+        guard request == inspectionID, case .inspecting(let pending) = drag else { return nil }
+        return pending.frame
+    }
+
     private mutating func cancelDrag() {
         actions.append(.cancel)
         switch drag {
@@ -245,14 +257,19 @@ struct InputRouter: Sendable {
     mutating func inspected(
         _ file: FileOffer?, for target: MachineID, request: UInt64, now: ContinuousClock.Instant = .now
     ) -> Bool {
-        guard request == inspectionID, case .inspecting(target, let point, let departure, let edge) = drag
-        else { return false }
+        guard request == inspectionID, case .inspecting(let pending) = drag, pending.target == target else {
+            return false
+        }
         guard let file, options.clipboard.permits(.file) else {
             drag = .localOnly
             return false
         }
         drag = .file(file)
-        switchTo(target, at: point, departure: departure, edge: edge, now: now)
+        // trackLocal kept updating the position while Finder validated the
+        // file. Both machines should use the latest point along the edge.
+        let departure = route.desktop.quartz(route.location)
+        let point = route.desktop.landing(from: pending.edge, at: route.location)
+        switchTo(target, at: point, departure: departure, edge: pending.edge, gain: pending.gain, now: now)
         return true
     }
 
@@ -298,14 +315,14 @@ struct InputRouter: Sendable {
 
     mutating func switchTo(
         _ target: MachineID, at point: CGPoint = .center, departure: CGPoint? = nil,
-        edge: Edge? = nil, now: ContinuousClock.Instant = .now
+        edge: Edge? = nil, gain: CGFloat? = nil, now: ContinuousClock.Instant = .now
     ) {
         guard route.destination != target,
             target == local || target == .all || route.layout.slots.contains(target)
         else { return }
         let wasRemote = route.remote
         leaveCurrentTarget(for: target, crossingEdge: edge != nil)
-        route.select(target, at: point, now: now)
+        route.select(target, at: point, gain: gain, now: now)
         incoming = nil
 
         // AppKit may still be applying the previous switch. Keep drag and key
@@ -549,8 +566,9 @@ struct InputRouter: Sendable {
 
     private mutating func localMotion(_ sample: PointerSample, now: ContinuousClock.Instant) -> InputDisposition {
         let allowed = !fullscreenBlocked && allowsSwitch(sample.flags)
-        if case .inspecting(_, _, _, let edge) = drag,
-            !allowed || route.desktop.edge(at: sample.position, blockCorners: options.blockCorners) != edge
+        if case .inspecting(let pending) = drag,
+            !allowed || !pending.frame.contains(sample.position)
+                || route.desktop.edge(at: sample.position, blockCorners: options.blockCorners) != pending.edge
         {
             actions.append(.cancel)
             drag = .local
@@ -565,11 +583,16 @@ struct InputRouter: Sendable {
         if nativeDrag {
             // Finder has to confirm an actual file before we leave the Mac.
             if allowed, case .local = drag, sample.type == .leftMouseDragged, options.clipboard.permits(.file),
-                let edge = route.crossing(at: sample.position, blockCorners: options.blockCorners)
+                let next = route.crossing(at: sample.position, blockCorners: options.blockCorners),
+                let frame = route.desktop.dragInspectionFrame(at: sample.position, crossing: next.edge)
             {
-                drag = .inspecting(edge.id, edge.point, sample.position, edge.edge)
+                // Sample the same gain as an immediate crossing. Repeated
+                // pushes against the edge can evict all free-motion samples
+                // while Finder is deciding whether this is a file.
+                drag = .inspecting(Inspection(
+                    target: next.id, edge: next.edge, frame: frame, gain: route.departureGain(at: now)))
                 inspectionID &+= 1
-                actions.append(.inspect(edge.id, inspectionID))
+                actions.append(.inspect(next.id, inspectionID))
             }
             return .pass
         }

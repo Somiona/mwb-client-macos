@@ -21,7 +21,8 @@ final class DragDropManager {
         self.submit = submit
         let dropView = FileDropView()
         panel = CursorPanel(
-            view: dropView, side: 64, level: NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1))
+            view: dropView, side: Desktop.fileDropSide,
+            level: NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1))
         dropView.registerForDraggedTypes([.fileURL])
         dropView.accept = { [weak self] url in self?.capture(url) ?? false }
         dropView.dropped = onNativeDrop
@@ -45,7 +46,7 @@ final class DragDropManager {
         incomingPress = incoming
     }
 
-    func inspect(for target: MachineID, decide: ((FileOffer?) -> Bool)? = nil) {
+    func inspect(for target: MachineID, in frame: CGRect? = nil, decide: ((FileOffer?) -> Bool)? = nil) {
         if dropping != nil {
             hideDrop()
             submit(.send(MWBPacket(.clipboardDragDropOperation, to: target)))
@@ -55,7 +56,12 @@ final class DragDropManager {
         if captureTarget != nil { stopCapture() }
         captureTarget = target
         self.decide = decide
-        panel.park(at: .pointer, hide: false)
+        if let frame {
+            panel.park(in: frame, hide: false)
+        } else {
+            // ExplorerDragDrop can arrive away from a local screen edge.
+            panel.park(at: .pointer, hide: false)
+        }
         cleanup = Task {
             try? await Task.sleep(for: .milliseconds(500))
             if !Task.isCancelled { stopCapture() }

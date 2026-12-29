@@ -47,7 +47,7 @@ If clicks stop working, open **Advanced → Diagnostics → Mouse button counts*
 
 - Enable **Share clipboard** on both sides. New text, RTF, HTML and images can be shared. Small content travels on the message connection. For larger content and files, switch to the receiving computer within 30 seconds of copying.
 - **Copy and paste** one local file up to 100 MiB. Switch to the receiving computer to start the transfer. On macOS, the file is ready to paste once the transfer finishes.
-- **Drag** one local file across the screen boundary and release on the destination. A drop on the Mac leaves the clipboard and the frontmost app alone. Folders, network files and batches of files are unsupported.
+- **Drag** one local file across the screen boundary and release on the destination. When leaving the Mac, cross at least 100 points away from a corner. A drop on the Mac leaves the clipboard and the frontmost app alone. Folders, network files and batches of files are unsupported.
 - **Incoming files** are saved in `~/Desktop/MWB`. Allow Desktop folder access when prompted. If a name already exists, the new file gets a numbered suffix.
 - **File transfers** shows progress and recent files. Open it from the sidebar or the menu bar. Drag a received file into any app that accepts file drops, double-click to open it, or choose **Copy** from its context menu. Clearing the tray leaves the files on disk. The tray keeps up to 30 finished transfers until you quit.
 - **Screenshots** require explicit opt-in on the Mac being captured and Screen Recording permission. This Mac shares its main display. Incoming screenshots go to the clipboard.
@@ -82,7 +82,9 @@ make interop POWERTOYS_ROOT=/path/to/v0.103.3551 \
 
 The [protocol guide](docs/protocol/00.%20overview.md) links to the reference sources. Tests use disposable keys, temporary files and a private pasteboard. They do not require LAN credentials.
 
-Run `make benchmark` with the same reference checkouts for a local input performance check. It sends synthetic movement and alternating button presses through the Mac router to each PowerToys reference peer. The benchmark verifies button order, total movement and inline image framing. It reports round-trip times through the echo peer, including the wait for a later position when moves merge. The clipboard time covers receipt of the first fragment through the end marker. These measurements exclude physical input, LAN latency and desktop rendering.
+Run `make benchmark` with the same reference checkouts for a local input performance check. It sends synthetic movement and alternating button presses through the Mac router to each PowerToys reference peer. The benchmark verifies button order, total movement and inline image framing. It reports round-trip times through the echo peer, including the wait for a later position when moves merge. The clipboard time covers receipt of the first fragment through the end marker.
+
+Three 1,000 Hz runs compare ordinary absolute movement (`pointer`) with a confirmed file drag under a simulated system cursor lock (`file`) or software parking (`backgroundFile`). The `echo-gap` metric measures the interval between consecutive movement replies received on the Mac. Tests use a temporary file and stub out cursor operations. They exclude physical input, Finder, LAN latency and desktop rendering.
 
 ## License
 

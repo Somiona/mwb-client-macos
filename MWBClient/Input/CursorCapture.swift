@@ -17,7 +17,6 @@ final class CursorCapture: CursorControl {
     private let panel = CursorPanel(view: CursorView(), acceptsFocus: true)
     private lazy var focus = CursorFocus(panel: panel)
     private var parkedAt: CGPoint?
-    private var waitingForDrop = false
     private var detached = false
     private var systemHidden = false
 
@@ -31,17 +30,17 @@ final class CursorCapture: CursorControl {
 
     func capture(at point: CGPoint, hide: Bool, nativeDrag: Bool) {
         parkedAt = point
-        waitingForDrop = nativeDrag
         if hide {
             panel.park(at: point, hide: true)
             CursorView.invisible.set()
-            if !nativeDrag { enterPanel() }
         } else {
             releaseSystemCursor()
             focus.end()
             showCursor()
-            acquireSystemCursor()
         }
+        // Finder owns the native drag until mouse-up. Defer only hover and
+        // focus changes. If we're already active, use the usual Quartz lock.
+        if hide && !nativeDrag { enterPanel() } else { acquireSystemCursor() }
     }
 
     @objc private func becameActive() {
@@ -56,7 +55,7 @@ final class CursorCapture: CursorControl {
     }
 
     private func acquireSystemCursor() {
-        guard let point = parkedAt, !waitingForDrop, NSApp.isActive else { return }
+        guard let point = parkedAt, NSApp.isActive else { return }
         if !detached { detached = CGAssociateMouseAndMouseCursorPosition(0) == .success }
         positionLock.setDetached(detached, at: point)
         guard panel.view.hidesPointer else { return }
@@ -79,7 +78,6 @@ final class CursorCapture: CursorControl {
     // below the HID tap, after any native drag has given up the cursor.
     func enterPanel() {
         guard let point = parkedAt, panel.view.hidesPointer else { return }
-        waitingForDrop = false
         acquireSystemCursor()
         hover(at: point)
         focus.begin()
@@ -101,7 +99,6 @@ final class CursorCapture: CursorControl {
     func release(at point: CGPoint) {
         guard positionLock.place(at: point) else { return }
         parkedAt = nil
-        waitingForDrop = false
         releaseSystemCursor()
         focus.end()
         showCursor()
@@ -121,6 +118,7 @@ final class CursorCapture: CursorControl {
 @MainActor
 final class CursorPanel: NSPanel {
     let view: CursorView
+    private let side: CGFloat
     private let acceptsFocus: Bool
     private var dismissal: Task<Void, Never>?
     override var canBecomeKey: Bool { acceptsFocus }
@@ -131,6 +129,7 @@ final class CursorPanel: NSPanel {
         acceptsFocus: Bool = false
     ) {
         self.view = view
+        self.side = side
         self.acceptsFocus = acceptsFocus
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: side, height: side),
@@ -152,14 +151,22 @@ final class CursorPanel: NSPanel {
     }
 
     func park(at point: CGPoint, hide: Bool) {
+        // After inspection the same destination must accept Finder's up,
+        // but only the small square around the parked pointer should remain.
+        park(in: CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side), hide: hide)
+    }
+
+    func park(in rect: CGRect, hide: Bool) {
         dismissal?.cancel()
         dismissal = nil
         ignoresMouseEvents = false
         view.hidesPointer = hide
-        setFrameOrigin(
-            CGPoint(
-                x: point.x - frame.width / 2,
-                y: CGDisplayBounds(CGMainDisplayID()).height - point.y - frame.height / 2))
+        let origin = CGPoint(x: rect.minX, y: CGDisplayBounds(CGMainDisplayID()).height - rect.maxY)
+        if frame.size == rect.size {
+            setFrameOrigin(origin)
+        } else {
+            setFrame(CGRect(origin: origin, size: rect.size), display: true, animate: false)
+        }
         orderFrontRegardless()
     }
 

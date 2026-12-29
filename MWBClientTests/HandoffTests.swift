@@ -273,6 +273,63 @@ final class HandoffTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(landing.x, 1600)
     }
 
+    func testFinderCanSlideAlongTheEdgeWhileInspectionIsPending() throws {
+        let item = try file()
+        // The two missed Finder drags started 52 and 50 points from the
+        // old panel's centre and reached 221 and 282 points before timeout.
+        for offsets in [[52, 221], [-50, -282]] {
+            var state = session()
+            _ = state.physical(pointer(.leftMouseDown, at: edge))
+            _ = state.physical(pointer(.leftMouseDragged, at: edge))
+            let id = state.inspectionID
+            let frame = try XCTUnwrap(state.inspectionFrame(for: id))
+            var last = edge
+            for dy in offsets {
+                last.y = edge.y + CGFloat(dy)
+                XCTAssertTrue(frame.contains(last))
+                XCTAssertEqual(state.physical(pointer(.leftMouseDragged, at: last, dy: 2)), .pass)
+                XCTAssertEqual(state.inspectionFrame(for: id), frame)
+                XCTAssertFalse(state.route.remote)
+            }
+            let inspections = state.takeActions().compactMap { action -> UInt64? in
+                if case .inspect(_, let request) = action { return request }
+                return nil
+            }
+            XCTAssertEqual(inspections, [id])
+            XCTAssertTrue(state.inspected(item, for: windows.id, request: id))
+            XCTAssertNil(state.inspectionFrame(for: id))
+            XCTAssertEqual(state.route.location.y, desktop.normalized(last).y, accuracy: 0.01)
+            XCTAssertEqual(cursorPositions(state.takeActions()), [desktop.parkingPoint(near: last, crossing: .right)])
+        }
+    }
+
+    func testFileCornersCancelInspectionAndTimeoutDoesNotRetry() throws {
+        var state = session()
+        let corner = CGPoint(x: edge.x, y: desktop.displays[0].minY + 10)
+        _ = state.physical(pointer(.leftMouseDown, at: corner))
+        _ = state.physical(pointer(.leftMouseDragged, at: corner))
+        XCTAssertEqual(state.inspectionID, 0)
+        _ = state.physical(pointer(.leftMouseDragged, at: edge))
+        let first = state.inspectionID
+        XCTAssertNotNil(state.inspectionFrame(for: first))
+        _ = state.physical(pointer(.leftMouseDragged, at: corner))
+        XCTAssertNil(state.inspectionFrame(for: first))
+        XCTAssertFalse(state.inspected(try file(), for: windows.id, request: first))
+        _ = state.physical(pointer(.leftMouseDragged, at: edge))
+        let second = state.inspectionID
+        XCTAssertNotEqual(first, second)
+        XCTAssertNil(state.inspectionFrame(for: first))
+        XCTAssertFalse(state.inspected(nil, for: windows.id, request: second))
+        for x in [edge.x - 100, edge.x, edge.x] {
+            _ = state.physical(pointer(.leftMouseDragged, at: CGPoint(x: x, y: edge.y)))
+        }
+        XCTAssertEqual(state.inspectionID, second)
+        XCTAssertEqual(state.physical(pointer(.leftMouseUp, at: edge)), .pass)
+        XCTAssertTrue(forwarded.isEmpty)
+        // Reserving the file strip's ends does not enable general corner blocking.
+        XCTAssertEqual(depart(&state, at: corner), .consume)
+    }
+
     func testOnlyConfirmedFileDragsCrossAndTheirMotionIsExclusive() throws {
         var session = session()
         XCTAssertEqual(session.physical(pointer(.leftMouseDown, at: edge)), .pass)
@@ -429,6 +486,64 @@ final class HandoffTests: XCTestCase {
         XCTAssertEqual(
             forwarded.filter { $0.wmMessage == .mouseMove }.compactMap(\.relativeDelta),
             [CGPoint(x: 4, y: 2), CGPoint(x: 9, y: -3)])
+    }
+
+    func testConfirmedFinderDragUsesTheSameMovementPacketsAsAnEmptyPointer() throws {
+        let item = try file()
+        for relative in [false, true] {
+            var baseline = [SIMD4<UInt32>]()
+            for dragging in [false, true] {
+                commands.withLock { $0.removeAll() }
+                var state = session(relative: relative)
+                let type: CGEventType = dragging ? .leftMouseDragged : .mouseMoved
+                let start = ContinuousClock.Instant.now
+                let inside = CGPoint(x: edge.x - 8, y: edge.y)
+                if dragging { _ = state.physical(pointer(.leftMouseDown, at: inside), now: start) }
+                // Both gestures approach with two points per device count.
+                for x in [inside.x, inside.x + 4] {
+                    let move = pointer(type, at: CGPoint(x: x, y: edge.y), dx: 2, cursorDelta: CGPoint(x: 4, y: 0))
+                    XCTAssertEqual(state.physical(move, now: start), .pass)
+                }
+                let hit = state.physical(pointer(type, at: edge, dx: 8), now: start)
+                XCTAssertEqual(hit, dragging ? .pass : .consume)
+                if dragging {
+                    // A 1 kHz mouse can fill the motion history while Finder
+                    // validates the file. These reports are clamped at the edge.
+                    for tick in 1...32 {
+                        let push = pointer(type, at: edge, dx: 3)
+                        XCTAssertEqual(state.physical(push, now: start + .milliseconds(tick)), .pass)
+                    }
+                    XCTAssertTrue(
+                        state.inspected(item, for: windows.id, request: state.inspectionID, now: start + .milliseconds(35)))
+                }
+                let anchor = try XCTUnwrap(cursorPositions(state.takeActions()).first)
+                let entry = state.route.location
+                for dx: Int64 in [3, 0, 2, -1, 8] {
+                    let move = pointer(type, at: anchor, dx: dx, cursorDelta: CGPoint(x: -900, y: 600))
+                    XCTAssertEqual(state.physical(move, now: start + .milliseconds(36)), .consume)
+                    XCTAssertTrue(state.actions.isEmpty)
+                }
+                if !relative {
+                    XCTAssertEqual(state.route.location.x, entry.x + 24 * 65535 / desktop.primary.width, accuracy: 0.01)
+                }
+                let packets = commands.withLock { values in
+                    values.compactMap { command -> SIMD4<UInt32>? in
+                        switch command {
+                        case .enter(let p), .send(let p): return p.fields
+                        default: return nil
+                        }
+                    }
+                }
+                XCTAssertEqual(packets.count, 5)
+                if dragging {
+                    XCTAssertEqual(packets, baseline)
+                    XCTAssertEqual(state.physical(pointer(.leftMouseUp, at: anchor)), .finishDrag(at: anchor))
+                    XCTAssertEqual(forwarded.last?.wmMessage, .lButtonUp)
+                } else {
+                    baseline = packets
+                }
+            }
+        }
     }
 
     func testParkedDragsKeepBothButtonPairsAndIgnoreRepeatedCursorCorrections() {
