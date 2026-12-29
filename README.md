@@ -22,6 +22,10 @@ In **Screen Layout**, drag computers to swap slots, choose a single row or two r
 
 Move through an outside edge to switch computers. You can stop on the last pixel to click or slide along the edge. With **Wrap mouse** enabled, continuing past the far edge can bring you back to the first computer. While you control another computer, the Mac parks its cursor just inside the display you left. Changing the Mac display configuration returns control to the Mac.
 
+Both mouse modes use unaccelerated device movement while the pointer is parked. Some virtual pointing devices supply only a cursor position. If you switch to one of these devices while controlling another computer, press **Control + Option + Escape** to return to the Mac.
+
+With **Hide cursor when controlling another computer** enabled, MWB briefly waits for a quick reversal, then gives a transparent panel focus so macOS can hide and disconnect the pointer. The previous Mac app may dismiss menus or end text composition when it loses focus. MWB returns focus when you come back, unless you selected another app. Turn this option off to keep the Mac app in front.
+
 | Default shortcut | Action |
 | --- | --- |
 | Control + Option + Escape | Return control to this Mac |
@@ -36,6 +40,8 @@ Move through an outside edge to switch computers. You can stop on the last pixel
 **Advanced → Keyboard** follows the active Mac input source by default. If Windows uses a different layout, choose **US (ANSI)** or **Brazilian (ABNT2)**. This controls the slash, backslash, brackets and keypad decimal in both directions.
 
 Enable **Swap Option and Command** to pair Command with Alt and Option with the Windows key in both directions. Local shortcuts stay the same. **Advanced → Mouse → Invert scrolling from Windows** reverses incoming vertical and horizontal scrolling.
+
+If clicks stop working, open **Advanced → Diagnostics → Mouse button counts**. Compare the totals before and after one click on the remote computer. **Submitted** counts outgoing button messages per destination. **Written** counts completed network writes on this Mac. Windows does not acknowledge individual clicks. The counters keep only left and right press and release totals in memory. They survive **Refresh** and clear on **Disconnect** or quit.
 
 ## Clipboard and files
 
@@ -75,6 +81,8 @@ make interop POWERTOYS_ROOT=/path/to/v0.103.3551 \
 ```
 
 The [protocol guide](docs/protocol/00.%20overview.md) links to the reference sources. Tests use disposable keys, temporary files and a private pasteboard. They do not require LAN credentials.
+
+Run `make benchmark` with the same reference checkouts for a local input performance check. It sends synthetic movement and alternating button presses through the Mac router to each PowerToys reference peer. The benchmark verifies button order, total movement and inline image framing. It reports round-trip times through the echo peer, including the wait for a later position when moves merge. The clipboard time covers receipt of the first fragment through the end marker. These measurements exclude physical input, LAN latency and desktop rendering.
 
 ## License
 

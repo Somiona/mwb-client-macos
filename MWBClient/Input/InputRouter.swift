@@ -2,12 +2,11 @@ import CoreGraphics
 import Foundation
 
 // The HID thread owns the synchronous decision to pass or consume an event.
-// Window operations, system cursor changes and settings writes are queued for AppKit.
+// Window operations, cursor appearance and settings writes are queued for AppKit.
 enum InputAction: Sendable {
     case releaseInjectedInput
     case capture(CGPoint)
     case land(CGPoint)
-    case recenter(CGPoint)
     case switched(MachineID)
     case press
     case inspect(MachineID, UInt64)
@@ -22,7 +21,7 @@ enum InputAction: Sendable {
 
     var controlsCursor: Bool {
         switch self {
-        case .capture, .land, .recenter: true
+        case .capture, .land: true
         default: false
         }
     }
@@ -53,11 +52,20 @@ struct InputRouter: Sendable {
         }
     }
 
+    private enum HeldKey {
+        case consumed
+        case forwarded(KeyboardData)
+    }
+
     private let submit: @Sendable (NodeCommand) -> Void
+    private let cursorLock: CursorLock?
     private(set) var route: EdgeDetector
     private var local: MachineID { route.local.id }
     private(set) var options: Preferences
     var fullscreenBlocked = false
+    private var nextActivity = ContinuousClock.Instant.now
+    private(set) var actions: [InputAction] = []
+
     var showingDrop = false
     private var drag = Drag.idle
     private(set) var inspectionID: UInt64 = 0
@@ -66,19 +74,18 @@ struct InputRouter: Sendable {
     private var parkedSince: UInt64 = 0
     private var landingEdge: Edge?
     private var incoming: (peer: MachineID, time: ContinuousClock.Instant, announced: Bool)?
-    private enum HeldKey {
-        case consumed
-        case forwarded(KeyboardData)
-    }
+
     var mapping = KeyCodeMapper()
     var capsLock = false
     private var heldKeys: [UInt16: HeldKey] = [:]
     private var lastLock: ContinuousClock.Instant?
-    private var nextActivity = ContinuousClock.Instant.now
-    private(set) var actions: [InputAction] = []
 
-    init(options: Preferences, desktop: Desktop, submit: @escaping @Sendable (NodeCommand) -> Void) {
+    init(
+        options: Preferences, desktop: Desktop, cursorLock: CursorLock? = nil,
+        submit: @escaping @Sendable (NodeCommand) -> Void
+    ) {
         self.options = options
+        self.cursorLock = cursorLock
         self.submit = submit
         let layout = ResolvedLayout(options.layout, online: [options.local])
         route = EdgeDetector(local: options.local, layout: layout, desktop: desktop)
@@ -91,7 +98,7 @@ struct InputRouter: Sendable {
 
     func isCurrent(_ action: InputAction, visit: UInt64) -> Bool {
         switch action {
-        case .capture(let point), .recenter(let point):
+        case .capture(let point):
             // A peer-to-peer switch keeps the same Mac parking surface.
             return route.remote && visit >= parkedSince && anchor == point
         default: return visit == route.generation
@@ -158,6 +165,25 @@ struct InputRouter: Sendable {
         switchTo(local, at: route.location)
     }
 
+    mutating func refreshConnections() {
+        // Finish only presses that belong to this session. Keep movement
+        // local until a fresh peer list arrives from the network.
+        restore()
+        update([], layout: options.layout)
+        submit(.refresh)
+    }
+
+    // MARK: - Control requests from a peer
+
+    mutating func nextMachine(
+        _ data: MouseData, from peer: Machine, flags: CGEventFlags, now: ContinuousClock.Instant = .now
+    ) {
+        guard options.relative, allowsSwitch(flags),
+            let next = route.crossing(requestedBy: peer, data: data, now: now)
+        else { return }
+        switchTo(next.id, at: next.point, edge: next.edge, now: now)
+    }
+
     // MachineSwitched is a clipboard notification, not an acknowledgement.
     // It can corroborate a new input stream but never changes ownership alone.
     mutating func announce(_ peer: MachineID, at time: ContinuousClock.Instant) {
@@ -194,6 +220,8 @@ struct InputRouter: Sendable {
         switchTo(local, at: landing ?? route.location, now: received)
         return true
     }
+
+    // MARK: - File drag handoff
 
     private mutating func cancelDrag() {
         actions.append(.cancel)
@@ -236,15 +264,6 @@ struct InputRouter: Sendable {
         }
     }
 
-    mutating func nextMachine(
-        _ data: MouseData, from peer: Machine, flags: CGEventFlags, now: ContinuousClock.Instant = .now
-    ) {
-        guard options.relative, allowsSwitch(flags),
-            let next = route.crossing(requestedBy: peer, data: data, now: now)
-        else { return }
-        switchTo(next.id, at: next.point, edge: next.edge, now: now)
-    }
-
     // Order the drag notification before HideMouse, the first move and any
     // following release, even if the AppKit thread has not run yet.
     private mutating func redirectDrag(to target: MachineID) {
@@ -275,20 +294,45 @@ struct InputRouter: Sendable {
         }
     }
 
+    // MARK: - Switch ownership
+
     mutating func switchTo(
         _ target: MachineID, at point: CGPoint = .center, departure: CGPoint? = nil,
         edge: Edge? = nil, now: ContinuousClock.Instant = .now
     ) {
-        let previous = route.destination
-        guard previous != target,
+        guard route.destination != target,
             target == local || target == .all || route.layout.slots.contains(target)
         else { return }
+        let wasRemote = route.remote
+        leaveCurrentTarget(for: target, crossingEdge: edge != nil)
+        route.select(target, at: point, now: now)
+        incoming = nil
+
+        // AppKit may still be applying the previous switch. Keep drag and key
+        // actions ordered, but discard superseded cursor and clipboard updates.
+        let changesParking = wasRemote != route.remote
+        actions.removeAll {
+            if case .switched = $0 { return true }
+            return changesParking && $0.controlsCursor
+        }
+        if changesParking { updateParking(departure: departure, edge: edge) }
+        if target != .all { actions.append(.switched(target)) }
+        if route.remote {
+            let move = MouseData(
+                x: Int32(route.location.x), y: Int32(route.location.y),
+                dwFlags: WMMouseMessage.mouseMove.rawValue)
+            submit(.enter(move.packet(to: target)))
+        }
+    }
+
+    private mutating func leaveCurrentTarget(for target: MachineID, crossingEdge: Bool) {
+        let previous = route.destination
         for (code, held) in heldKeys {
             guard case .forwarded(let key) = held else { continue }
             submit(.send(key.release.packet(to: previous)))
             heldKeys[code] = previous == .all ? nil : .consumed
         }
-        if edge == nil { cancelDrag() }
+        if !crossingEdge { cancelDrag() }
         if options.clipboard.permits(.file) { redirectDrag(to: target) }
         for button in PointerButton.allCases where buttons[button] == .forwarded(previous) {
             // Explorer must still see left-down when it inspects the drag.
@@ -296,41 +340,26 @@ struct InputRouter: Sendable {
             if button == .left, case .remote(previous, false) = drag { continue }
             release(button, on: previous)
         }
-        let wasRemote = route.remote
-        if wasRemote { submit(.send(MWBPacket(.hideMouse, to: previous))) }
-        // Committing the destination also transfers input ownership. Cursor
-        // placement is a one-way notification to AppKit, never a gate on input.
-        route.select(target, at: point, now: now)
-        incoming = nil
-        if wasRemote != route.remote {
-            // If AppKit fell behind, apply only the final cursor placement.
-            // Drag, key and clipboard operations keep their original order.
-            actions.removeAll(where: \.controlsCursor)
-        }
-        if route.remote && !wasRemote {
+        if route.remote { submit(.send(MWBPacket(.hideMouse, to: previous))) }
+    }
+
+    // Lock synchronously on the HID thread. Peer-to-peer switches keep the
+    // same parking point and never move the Mac cursor.
+    private mutating func updateParking(departure: CGPoint?, edge: Edge?) {
+        if route.remote {
             let parking = route.desktop.parkingPoint(
                 near: departure ?? route.desktop.quartz(route.location), crossing: edge)
             anchor = parking
             parkedSince = route.generation
+            cursorLock?.acquire(at: parking)
             actions.append(.releaseInjectedInput)
             actions.append(.capture(parking))
-        } else if wasRemote && !route.remote {
+        } else {
+            cursorLock?.cancel()
             anchor = nil
             landingEdge = edge
             let proposed = route.desktop.quartz(route.location)
             actions.append(.land(route.desktop.visiblePoint(proposed, crossing: edge)))
-        }
-        actions.removeAll {
-            if case .switched = $0 { return true }
-            return false
-        }
-        if target == .all { return }
-        actions.append(.switched(target))
-        if route.remote {
-            let move = MouseData(
-                x: Int32(route.location.x), y: Int32(route.location.y),
-                dwFlags: WMMouseMessage.mouseMove.rawValue)
-            submit(.enter(move.packet(to: target)))
         }
     }
 
@@ -358,6 +387,8 @@ struct InputRouter: Sendable {
         case .mouse(let sample): return mouse(sample, now: now)
         }
     }
+
+    // MARK: - Physical keyboard and shortcuts
 
     private mutating func keyboard(
         _ type: CGEventType, _ code: UInt16, _ flags: CGEventFlags, repeatKey: Bool,
@@ -426,8 +457,7 @@ struct InputRouter: Sendable {
         switch String(scalar) {
         case keys.all: switchTo(route.destination == .all ? local : .all, now: now)
         case keys.refresh:
-            restore()
-            submit(.refresh)
+            refreshConnections()
         case keys.easy:
             options.easyMouse = options.easyMouse == .disabled ? .enabled : .disabled
             actions.append(.easy(options.easyMouse))
@@ -447,11 +477,13 @@ struct InputRouter: Sendable {
         return true
     }
 
+    // MARK: - Physical pointer
+
     private mutating func mouse(_ sample: PointerSample, now: ContinuousClock.Instant) -> InputDisposition {
         if sample.message == .mouseMove {
             if route.destination == local { return localMotion(sample, now: now) }
-            if route.remote { return remoteMotion(sample, now: now) }
-            _ = route.track(sample, canCross: false, blockCorners: false, now: now)
+            if route.remote { return remoteMotion(sample.deviceDelta, flags: sample.flags, now: now) }
+            _ = route.trackLocal(sample, canCross: false, blockCorners: false, learnGain: !options.relative, now: now)
             forward(.mouseMove)
             return .pass
         }
@@ -527,8 +559,9 @@ struct InputRouter: Sendable {
         let owner = sample.draggedButton.flatMap { buttons[$0] }
         let nativeDrag = (sample.draggedButton != nil && owner?.remote != true)
             || buttons.values.contains { !$0.remote }
-        let next = route.track(
-            sample, canCross: allowed && !nativeDrag, blockCorners: options.blockCorners, now: now)
+        let next = route.trackLocal(
+            sample, canCross: allowed && !nativeDrag, blockCorners: options.blockCorners,
+            learnGain: !options.relative, now: now)
         if nativeDrag {
             // Finder has to confirm an actual file before we leave the Mac.
             if allowed, case .local = drag, sample.type == .leftMouseDragged, options.clipboard.permits(.file),
@@ -552,16 +585,17 @@ struct InputRouter: Sendable {
         return owner?.remote == true ? .moveLocally : .pass
     }
 
-    private mutating func remoteMotion(_ sample: PointerSample, now: ContinuousClock.Instant) -> InputDisposition {
-        if let anchor, sample.position != anchor, !actions.contains(where: \.controlsCursor) {
-            actions.append(.recenter(anchor))
-        }
+    private mutating func remoteMotion(
+        _ counts: CGPoint, flags: CGEventFlags, now: ContinuousClock.Instant
+    ) -> InputDisposition {
+        cursorLock?.motion()
+        guard counts != .zero else { return .consume }
         let previous = route.location
         if options.relative {
-            let delta = route.trackRelative(sample, now: now)
-            if delta != .zero { forward(.mouseMove, delta: delta) }
-        } else if let next = route.track(
-            sample, canCross: allowsSwitch(sample.flags), blockCorners: options.blockCorners, now: now)
+            route.trackRelative(counts, now: now)
+            forward(.mouseMove, delta: counts)
+        } else if let next = route.trackAbsolute(
+            counts, canCross: allowsSwitch(flags), blockCorners: options.blockCorners, now: now)
         {
             switchTo(next.id, at: next.point, edge: next.edge, now: now)
         } else if route.location != previous {

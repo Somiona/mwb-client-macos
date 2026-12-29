@@ -117,7 +117,7 @@ final class DragDropManager {
         guard dropping != nil else { return }
         indicator.setFrameTopLeftPoint(
             CGPoint(x: point.x + 12, y: CGDisplayBounds(CGMainDisplayID()).height - point.y))
-        indicator.orderFrontRegardless()
+        if !indicator.isVisible { indicator.orderFrontRegardless() }
     }
 
     func hideDrop() {

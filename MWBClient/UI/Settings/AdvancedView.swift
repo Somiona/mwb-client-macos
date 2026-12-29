@@ -19,6 +19,7 @@ struct AdvancedView: View {
                 Toggle("Invert scrolling from Windows", isOn: $settings.options.input.invertRemoteScroll)
                 Toggle("Block mouse at screen corners", isOn: $settings.options.blockCorners)
                 Toggle("Hide cursor when controlling another computer", isOn: $settings.options.hideCursor)
+                    .help("A transparent panel temporarily takes focus to hide the cursor. Returning to the Mac restores the previous app.")
                 Toggle("Draw a cursor for remote input", isOn: $settings.options.drawCursor)
                 Toggle("Disable switching from full-screen apps", isOn: $settings.options.blockFullscreen)
                 if settings.options.blockFullscreen {
@@ -74,6 +75,7 @@ struct AdvancedView: View {
                     }
             }
             Section("Diagnostics") {
+                MouseButtonCountsView()
                 Toggle("Log connection status", isOn: $settings.options.debugLogging)
                 LogConsoleView()
             }
@@ -91,6 +93,52 @@ struct AdvancedView: View {
         Picker(title, selection: binding) {
             Text("Off").tag("")
             ForEach(Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ").map(String.init), id: \.self) { Text($0).tag($0) }
+        }
+    }
+}
+
+private struct MouseButtonCountsView: View {
+    @Environment(AppCoordinator.self) private var coordinator
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup("Mouse button counts", isExpanded: $expanded) {
+            if expanded {
+                if coordinator.running {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        if let counts = coordinator.mouseButtonCounts { table(counts) }
+                    }
+                } else {
+                    Text("Connect to start counting outgoing mouse buttons.").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func table(_ counts: MouseButtonDiagnostics.Snapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .trailing, horizontalSpacing: 24, verticalSpacing: 4) {
+                GridRow {
+                    Text("Event").gridColumnAlignment(.leading)
+                    Text("Submitted")
+                    Text("Written")
+                }.foregroundStyle(.secondary)
+                row("Left down", counts.leftDown)
+                row("Left up", counts.leftUp)
+                row("Right down", counts.rightDown)
+                row("Right up", counts.rightUp)
+            }.monospacedDigit()
+            Text("Totals reset on Disconnect. Written means this Mac completed the network write. Windows receipt and clicks are unconfirmed.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func row(_ label: LocalizedStringKey, _ counts: MouseButtonDiagnostics.Counts) -> some View {
+        GridRow {
+            Text(label)
+            Text("\(counts.submitted)")
+            Text("\(counts.written)")
         }
     }
 }

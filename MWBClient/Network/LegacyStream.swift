@@ -6,6 +6,11 @@ import Network
 /// PowerToys 0.101 and 0.102. Never selected by probing or retrying a connection.
 actor LegacyStream: MWBStream {
     static let maxPayload = MWBConstants.fileBlockSize
+    // The legacy receiver reads each 64-byte DATA frame in two CryptoStream
+    // reads. During input, limit inline payload to 16 MiB/s to bound the
+    // backlog ahead of the next mouse or keyboard event.
+    static let inlineBatchIntervalDuringInput: Duration? =
+        .seconds(Double(MWBConstants.clipboardBatchSize) / (16 * 1024 * 1024))
     nonisolated let socket: NWConnection
     let channel: Channel
     private let writer: LegacyCipher

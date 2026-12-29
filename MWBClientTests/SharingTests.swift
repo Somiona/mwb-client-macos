@@ -103,7 +103,30 @@ final class SharingTests: XCTestCase {
             let hide = try await guest.input(.hideMouse)
             XCTAssertEqual(hide.des, guestID)
             try await guest.waitForPeers(0)
+            let once = MouseButtonDiagnostics.Counts(submitted: 1, written: 1)
+            XCTAssertEqual(
+                host.mouseButtons.snapshot, .init(leftDown: once, leftUp: once, rightDown: once, rightUp: once))
+            XCTAssertEqual(guest.mouseButtons.snapshot, .init())
         }
+    }
+
+    func testButtonCountsDistinguishMissingRouteAndIgnoreOtherInput() async throws {
+        let (sender, other) = try nodes()
+        let ignored: [WMMouseMessage] = [
+            .mouseMove, .mButtonDown, .mButtonUp, .mouseWheel, .mouseHWheel, .xButtonDown, .xButtonUp,
+        ]
+        for message in ignored {
+            await sender.send(MouseData(dwFlags: message.rawValue).packet(to: guestID))
+        }
+        let down = MouseData(dwFlags: WMMouseMessage.rButtonDown.rawValue)
+        await sender.send(down.packet(to: guestID, type: .nextMachine))
+        await sender.send(KeyboardData(vkCode: 0x41).packet(to: guestID))
+        XCTAssertEqual(sender.mouseButtons.snapshot, .init())
+
+        // With no route the sender can submit a button, but cannot write it.
+        await sender.send(down.packet(to: guestID))
+        XCTAssertEqual(sender.mouseButtons.snapshot, .init(rightDown: .init(submitted: 1, written: 0)))
+        XCTAssertEqual(other.mouseButtons.snapshot, .init())
     }
 
     func testInlineTextAndBitmapFollowEachOtherWithoutMixing() async throws {
@@ -124,7 +147,15 @@ final class SharingTests: XCTestCase {
     }
 
     func testPointerBurstsPreserveClickPositionsRelativeDistanceAndKeyOrderDuringCopy() async throws {
-        try await withPair { host, guest in
+        try await pointerBurstsDuringCopy(using: .authenticated)
+    }
+
+    func testLegacyPointerBurstsPreserveInputOrderDuringCopy() async throws {
+        try await pointerBurstsDuringCopy(using: .legacy)
+    }
+
+    private func pointerBurstsDuringCopy(using wireProtocol: WireProtocol) async throws {
+        try await withPair(using: wireProtocol) { host, guest in
             let image = Data(repeating: 0x37, count: 1_048_576)
             host.submit(.clipboard(.share(.image(image))))
             func send(_ data: MouseData) { host.submit(.send(data.packet(to: guestID))) }
@@ -181,6 +212,8 @@ final class SharingTests: XCTestCase {
                 }
             }
             XCTAssertEqual(events, ["down", "up", "key down", "scroll", "key up"])
+            let once = MouseButtonDiagnostics.Counts(submitted: 1, written: 1)
+            XCTAssertEqual(host.mouseButtons.snapshot, .init(leftDown: once, leftUp: once))
             XCTAssertEqual(
                 checkpoints,
                 [
@@ -331,17 +364,74 @@ final class SharingTests: XCTestCase {
     }
 
     func testRefreshRestoresControlWithoutRestartingTheHost() async throws {
-        try await refresh(using: .authenticated)
+        try await verifyReleaseOrder(using: .authenticated, closingWith: .refresh)
     }
 
     func testLegacyReconnectRestoresControlWithoutRestartingTheHost() async throws {
-        try await refresh(using: .legacy)
+        try await verifyReleaseOrder(using: .legacy, closingWith: .refresh)
     }
 
-    private func refresh(using wireProtocol: WireProtocol) async throws {
-        try await withPair(using: wireProtocol) { host, guest in
+    func testRemovingPeerDrainsBothButtonsBeforeDisconnect() async throws {
+        try await verifyReleaseOrder(using: .authenticated, closingWith: .layout(Layout(["Guest"])))
+    }
+
+    func testRemovingLegacyPeerDrainsBothButtonsBeforeDisconnect() async throws {
+        try await verifyReleaseOrder(using: .legacy, closingWith: .layout(Layout(["Guest"])))
+    }
+
+    func testStopWhileRefreshIsQueuedStillFinishesThePress() async throws {
+        try await withPair { host, guest in
+            guest.submit(.send(MouseData(dwFlags: WMMouseMessage.lButtonDown.rawValue).packet(to: hostID)))
+            let down = try await host.input(.mouse)
+            XCTAssertEqual(MouseData(from: down).wmMessage, .lButtonDown)
+            guest.submit(.send(MouseData(dwFlags: WMMouseMessage.lButtonUp.rawValue).packet(to: hostID)))
+            guest.submit(.send(MWBPacket(.hideMouse, to: hostID)))
             guest.submit(.refresh)
+            await guest.stop()
+            let up = try await host.input(.mouse)
+            XCTAssertEqual(MouseData(from: up).wmMessage, .lButtonUp)
+            _ = try await host.input(.hideMouse)
             try await host.waitForPeers(0)
+        }
+    }
+
+    private func verifyReleaseOrder(using wireProtocol: WireProtocol, closingWith command: NodeCommand) async throws {
+        try await withPair(using: wireProtocol) { host, guest in
+            // Make sure the remote system has already seen both presses.
+            func send(_ message: WMMouseMessage) {
+                guest.submit(.send(MouseData(x: 24000, y: 16000, dwFlags: message.rawValue).packet(to: hostID)))
+            }
+            for button in [WMMouseMessage.lButtonDown, .rButtonDown] {
+                send(button)
+                let down = try await host.input(.mouse)
+                XCTAssertEqual(MouseData(from: down).wmMessage, button)
+            }
+            // Submit the releases and connection change without yielding.
+            send(.lButtonUp)
+            send(.rButtonUp)
+            guest.submit(.send(MWBPacket(.hideMouse, to: hostID)))
+            guest.submit(command)
+            enum Delivery: Equatable, Sendable { case mouse(WMMouseMessage?), hide, disconnected }
+            var beforeDisconnect: [Delivery] = []
+            while true {
+                let next = try await host.next { event -> Delivery? in
+                    switch event {
+                    case .packet(_, let packet, _) where packet.packageType == .mouse:
+                        return .mouse(MouseData(from: packet).wmMessage)
+                    case .packet(_, let packet, _) where packet.packageType == .hideMouse: return .hide
+                    case .peers(let peers, _) where peers.isEmpty: return .disconnected
+                    default: return nil
+                    }
+                }
+                if next == .disconnected { break }
+                beforeDisconnect.append(next)
+            }
+            XCTAssertEqual(beforeDisconnect, [.mouse(.lButtonUp), .mouse(.rButtonUp), .hide])
+            try await guest.waitForPeers(0)
+            let once = MouseButtonDiagnostics.Counts(submitted: 1, written: 1)
+            XCTAssertEqual(
+                guest.mouseButtons.snapshot, .init(leftDown: once, leftUp: once, rightDown: once, rightUp: once))
+            guard case .refresh = command else { return }
             try await host.waitForPeers(1)
             try await guest.waitForPeers(1)
             guest.submit(.send(KeyboardData(vkCode: 0x42).packet(to: hostID)))
@@ -424,6 +514,9 @@ final class SharingTests: XCTestCase {
         }
         host.submit(.send(KeyboardData(vkCode: 0x41).packet(to: machines[2].id)))
         host.submit(.send(KeyboardData(vkCode: 0x42).packet(to: .all)))
+        for message in [WMMouseMessage.rButtonDown, .rButtonUp] {
+            host.submit(.send(MouseData.relative(.zero, message: message, wheel: 0).packet(to: .all)))
+        }
         let image = Data((0..<65_541).map { UInt8(truncatingIfNeeded: $0) }).dropFirst(4)
         host.submit(.clipboard(.share(.image(image))))
         for i in 1...3 {
@@ -433,11 +526,26 @@ final class SharingTests: XCTestCase {
             }
             let broadcast = try await nodes[i].input(.keyboard)
             XCTAssertEqual(KeyboardData(from: broadcast).vkCode, 0x42)
+            for expected in [WMMouseMessage.rButtonDown, .rButtonUp] {
+                let mouse = try await nodes[i].input(.mouse)
+                XCTAssertEqual(MouseData(from: mouse).wmMessage, expected)
+            }
             guard case .image(let copy) = try await nodes[i].clipboard(.paste) else {
                 return XCTFail("Expected an image on \(machines[i].name)")
             }
             XCTAssertEqual(copy.prefix(image.count), image)
         }
+        let copies = MouseButtonDiagnostics.Counts(submitted: 3, written: 3)
+        XCTAssertEqual(host.mouseButtons.snapshot, .init(rightDown: copies, rightUp: copies))
+
+        // Removing one route leaves the other writers live.
+        host.submit(.layout(Layout(machines.dropLast().map(\.name))))
+        host.submit(.send(KeyboardData(vkCode: 0x43).packet(to: .all)))
+        for i in 1...2 {
+            let key = try await nodes[i].input(.keyboard)
+            XCTAssertEqual(KeyboardData(from: key).vkCode, 0x43)
+        }
+        try await nodes[3].waitForPeers(0)
     }
 
     func testCancelledDragAndARepeatDropDoNotReplaceExistingFiles() async throws {

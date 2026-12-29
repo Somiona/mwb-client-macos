@@ -70,7 +70,7 @@ final class HandoffTests: XCTestCase {
     private func cursorPositions(_ actions: [InputAction]) -> [CGPoint] {
         actions.compactMap {
             switch $0 {
-            case .capture(let point), .recenter(let point), .land(let point): point
+            case .capture(let point), .land(let point): point
             default: nil
             }
         }
@@ -84,13 +84,13 @@ final class HandoffTests: XCTestCase {
 
         let drift = CGPoint(x: parked.x + 1, y: parked.y)
         XCTAssertEqual(session.physical(pointer(.mouseMoved, at: drift, dx: 1)), .consume)
-        XCTAssertEqual(cursorPositions(session.takeActions()), [parked])
+        XCTAssertTrue(cursorPositions(session.takeActions()).isEmpty)
 
         // When AppKit is busy, each delta still belongs to Windows.
         for dx: Int64 in [3, 2, -1] {
             XCTAssertEqual(session.physical(pointer(.mouseMoved, at: drift, dx: dx)), .consume)
         }
-        XCTAssertEqual(cursorPositions(session.takeActions()), [parked])
+        XCTAssertTrue(cursorPositions(session.takeActions()).isEmpty)
         XCTAssertEqual(session.physical(pointer(.mouseMoved, at: parked, dx: 4)), .consume)
         XCTAssertTrue(cursorPositions(session.takeActions()).isEmpty)
         XCTAssertEqual(forwarded.compactMap { $0.relativeDelta?.x }, [1, 3, 2, -1, 4])
@@ -126,9 +126,10 @@ final class HandoffTests: XCTestCase {
         let start = ContinuousClock.Instant.now
         depart(&session, now: start)
         let parked = try XCTUnwrap(cursorPositions(session.takeActions()).first)
+        XCTAssertTrue(desktop.screen(at: edge).contains(parked))
         let crossing = pointer(.mouseMoved, at: edge, dx: 1800)
         XCTAssertEqual(session.physical(crossing, now: start + .milliseconds(150)), .consume)
-        XCTAssertEqual(cursorPositions(session.takeActions()), [parked])
+        XCTAssertTrue(cursorPositions(session.takeActions()).isEmpty)
         let destinations = commands.withLock { queue in
             queue.compactMap { command -> MachineID? in
                 if case .enter(let packet) = command { return packet.des }
@@ -204,6 +205,55 @@ final class HandoffTests: XCTestCase {
         XCTAssertEqual(session.physical(pointer(.leftMouseUp, at: inside)), .pass)
     }
 
+    func testRefreshWithoutHeldButtonsNeverManufacturesAClick() {
+        for relative in [false, true] {
+            commands.withLock { $0.removeAll() }
+            var state = session(relative: relative)
+            XCTAssertEqual(depart(&state), .consume)
+            state.refreshConnections()
+            state.update([windows], layout: state.options.layout)
+            XCTAssertEqual(depart(&state), .consume)
+            XCTAssertEqual(forwarded.compactMap(\.wmMessage), [.mouseMove, .mouseMove])
+        }
+    }
+
+    func testRefreshReleasesOnlyHeldButtonsAndPreventsReentryBeforeReconnect() {
+        for hotkey in [false, true] {
+            var state = session()
+            depart(&state)
+            _ = state.physical(pointer(.leftMouseDown, at: edge))
+            _ = state.physical(pointer(.rightMouseDown, at: edge))
+            commands.withLock { $0.removeAll() }
+            if hotkey {
+                let refresh = CapturedInput.key(.keyDown, 0x0F, [.maskControl, .maskAlternate, .maskCommand])
+                XCTAssertEqual(state.physical(refresh), .consume)
+            } else {
+                state.refreshConnections()
+            }
+            XCTAssertFalse(state.route.remote)
+            XCTAssertEqual(state.physical(pointer(.leftMouseUp, at: edge)), .consume)
+            XCTAssertEqual(state.physical(pointer(.rightMouseUp, at: edge)), .consume)
+            XCTAssertEqual(depart(&state), .pass)
+            let order = commands.withLock { values in
+                values.compactMap { command -> String? in
+                    switch command {
+                    case .send(let p) where p.packageType == .mouse: return String(MouseData(from: p).dwFlags, radix: 16)
+                    case .send(let p) where p.packageType == .hideMouse: return "hide"
+                    case .refresh: return "refresh"
+                    default: return nil
+                    }
+                }
+            }
+            XCTAssertEqual(order, ["202", "205", "hide", "refresh"])
+            commands.withLock { $0.removeAll() }
+            state.update([windows], layout: state.options.layout)
+            XCTAssertEqual(depart(&state), .consume)
+            _ = state.physical(pointer(.leftMouseDown, at: edge))
+            _ = state.physical(pointer(.leftMouseUp, at: edge))
+            XCTAssertEqual(forwarded.compactMap(\.wmMessage), [.mouseMove, .lButtonDown, .lButtonUp])
+        }
+    }
+
     func testVerticalReturnInAGapLandsOnTheEnteringSide() throws {
         var session = session(Layout(["PC", "", "Mac", ""], oneRow: false))
         let start = ContinuousClock.Instant.now
@@ -238,7 +288,7 @@ final class HandoffTests: XCTestCase {
         let parked = try XCTUnwrap(cursorPositions(session.takeActions()).first)
         let drift = CGPoint(x: parked.x, y: parked.y - 1)
         XCTAssertEqual(session.physical(pointer(.leftMouseDragged, at: drift, dy: -1)), .consume)
-        XCTAssertEqual(cursorPositions(session.takeActions()), [parked])
+        XCTAssertTrue(cursorPositions(session.takeActions()).isEmpty)
         let release = session.physical(pointer(.leftMouseUp, at: edge))
         guard case .finishDrag(let anchor) = release else { return XCTFail("Native drag did not finish") }
         XCTAssertEqual(anchor, parked)
@@ -379,6 +429,39 @@ final class HandoffTests: XCTestCase {
         XCTAssertEqual(
             forwarded.filter { $0.wmMessage == .mouseMove }.compactMap(\.relativeDelta),
             [CGPoint(x: 4, y: 2), CGPoint(x: 9, y: -3)])
+    }
+
+    func testParkedDragsKeepBothButtonPairsAndIgnoreRepeatedCursorCorrections() {
+        for relative in [false, true] {
+            commands.withLock { $0.removeAll() }
+            var state = session(relative: relative)
+            state.switchTo(windows.id, departure: edge, edge: .right)
+            let point = desktop.parkingPoint(near: edge)
+            for left in [true, false] {
+                let down: CGEventType = left ? .leftMouseDown : .rightMouseDown
+                let drag: CGEventType = left ? .leftMouseDragged : .rightMouseDragged
+                let up: CGEventType = left ? .leftMouseUp : .rightMouseUp
+                let correction = CGPoint(x: -2200, y: 1200)
+                XCTAssertEqual(state.physical(pointer(down, at: point)), .consume)
+                for _ in 0..<8 {
+                    XCTAssertEqual(state.physical(pointer(drag, at: point, cursorDelta: correction)), .consume)
+                }
+                let move = pointer(drag, at: point, dx: 6, dy: -3, cursorDelta: correction)
+                XCTAssertEqual(state.physical(move), .consume)
+                XCTAssertEqual(state.physical(pointer(up, at: point)), .consume)
+            }
+            XCTAssertTrue(state.route.remote)
+            XCTAssertEqual(forwarded.compactMap(\.wmMessage), [
+                .mouseMove, .lButtonDown, .mouseMove, .lButtonUp, .rButtonDown, .mouseMove, .rButtonUp,
+            ])
+            if relative {
+                XCTAssertEqual(forwarded.filter { $0.wmMessage == .mouseMove }.compactMap(\.relativeDelta),
+                    Array(repeating: CGPoint(x: 6, y: -3), count: 2))
+            } else {
+                XCTAssertEqual(state.route.location.x, 32768 + 12 * 65535 / desktop.primary.width, accuracy: 0.01)
+                XCTAssertEqual(state.route.location.y, 32768 - 6 * 65535 / desktop.primary.height, accuracy: 0.01)
+            }
+        }
     }
 
     func testAnEarlyReturnRequestCannotBounceControlBetweenMachines() {

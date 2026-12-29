@@ -28,9 +28,11 @@ extension NWConnection {
             using: mwbParameters(for: channel))
     }
 
-    func deadline(_ seconds: Int) -> Task<Void, Never> {
+    func deadline(_ seconds: Int) -> Task<Void, Never> { deadline(.seconds(seconds)) }
+
+    func deadline(_ duration: Duration) -> Task<Void, Never> {
         Task {
-            try? await Task.sleep(for: .seconds(seconds))
+            try? await Task.sleep(for: duration)
             if !Task.isCancelled { cancel() }
         }
     }

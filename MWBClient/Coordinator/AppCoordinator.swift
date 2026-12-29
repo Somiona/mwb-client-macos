@@ -47,6 +47,7 @@ final class AppCoordinator {
     }
 
     var running: Bool { connectionState != .disconnected }
+    var mouseButtonCounts: MouseButtonDiagnostics.Snapshot? { node?.mouseButtons.snapshot }
 
     func openMainWindow() {
         presentSettings?()
@@ -181,7 +182,10 @@ final class AppCoordinator {
         errorMessage = message
     }
 
-    func refresh() { node?.submit(.refresh) }
+    func refresh() {
+        if let input { input.refreshConnections() }
+        else { node?.submit(.refresh) }
+    }
     func switchTo(_ id: MachineID) { input?.switchTo(id) }
     func requestScreenshot(_ peer: Machine) { node?.submit(.send(MWBPacket(.captureScreenCommand, to: peer.id))) }
 

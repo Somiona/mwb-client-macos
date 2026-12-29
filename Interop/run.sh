@@ -4,9 +4,20 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-swiftc -module-cache-path "$PWD/build/InteropModules" -swift-version 6 -parse-as-library -o "$work/mac" Interop/MacPeer.swift \
-    MWBClient/{Crypto,Protocol,State,Network}/*.swift MWBClient/Input/KeyCodeMapper.swift \
-    MWBClient/Clipboard/{ClipboardCodec,ClipboardTransfer}.swift
+sources=(MWBClient/{Crypto,Protocol,State,Network}/*.swift MWBClient/Input/KeyCodeMapper.swift
+    MWBClient/Clipboard/{ClipboardCodec,ClipboardTransfer}.swift)
+if [[ ${1:-} == --benchmark ]]; then
+    sources+=(-O -whole-module-optimization Interop/PointerBenchmark.swift
+        MWBClient/Input/{InputRouter,InputCapture,KeyboardSource,EdgeDetector,PointerMotion,CursorLock}.swift
+        MWBClient/Persistence/SettingsStore.swift MWBClient/Utils/ScreenInfo.swift)
+    peer=(dotnet run --configuration Release --project Peer.csproj -- "$work/mac" --benchmark)
+    # Avoid a mid-run JIT tier change in the echo peer.
+    export DOTNET_TieredCompilation=0
+else
+    sources+=(Interop/MacPeer.swift)
+    peer=(dotnet run --project Peer.csproj -- "$work/mac")
+fi
+swiftc -module-cache-path "$PWD/build/InteropModules" -swift-version 6 -parse-as-library -o "$work/mac" "${sources[@]}"
 
 run_peer() {
     local tag=$1 adapter=$2 root=$3
@@ -23,7 +34,7 @@ run_peer() {
     cp "$root/$source"/{Encryption,Package,PackageMonitor,DATA,ID,KEYBDDATA,MOUSEDATA,PackageType,ClipboardPostAction}.cs "$dest/"
     if [[ "$adapter" == Modern ]]; then cp "$root/$source/AuthenticatedStream.cs" "$dest/"; fi
     cp Interop/Peer.{cs,csproj} "Interop/$adapter.cs" "$dest/"
-    (cd "$dest" && dotnet run --project Peer.csproj -- "$work/mac")
+    (cd "$dest" && "${peer[@]}")
 }
 
 run_peer v0.103.3551 Modern "${POWERTOYS_ROOT:-reference/PowerToys}"

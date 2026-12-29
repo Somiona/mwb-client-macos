@@ -9,11 +9,11 @@ final class MouseSharingTests: XCTestCase {
     @MainActor
     private final class TestCursor: CursorControl {
         var position = CGPoint(x: 1919, y: 340)
+        let positionLock = CursorLock(position: { nil }, warp: { _ in })
         var parks: [CGPoint] = []
         var landings: [CGPoint] = []
 
         func capture(at point: CGPoint, hide: Bool, nativeDrag: Bool) { park(at: point) }
-        func maintain(at point: CGPoint) { park(at: point) }
         func enterPanel() {}
         func park(at point: CGPoint) {
             parks.append(point)

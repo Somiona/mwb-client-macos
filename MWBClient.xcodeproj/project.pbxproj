@@ -7,7 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		03B21CDEB3B69375F49AB647 /* CursorFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A58E650CB9DAE4AF4DA76F3B /* CursorFocus.swift */; };
 		06426C1285AA023437E7C852 /* KeyCodeMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD24509B5BCB183847AFE67F /* KeyCodeMapper.swift */; };
+		0724FA395B0D0026CD3B256F /* CursorFocusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68D98CB555F5191F462ED061 /* CursorFocusTests.swift */; };
 		0876E2CA30E7BC0CDA47D5D2 /* KeyboardSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8184F4F21DA9157EED677E1 /* KeyboardSource.swift */; };
 		14477F5DF0DD5ABC011F0BFD /* MachineID.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B0CEC22E5C2418C8A31BCA3 /* MachineID.swift */; };
 		188C72432675028FAD914BDC /* MWBPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDD724BDBFCCDEB3A54D1B66 /* MWBPacket.swift */; };
@@ -55,6 +57,7 @@
 		A74871FF060B77B321E529C2 /* MWBKeyboardData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59334291F885148BC161FCE2 /* MWBKeyboardData.swift */; };
 		AD8DC07806F67EC092414D5B /* MWBStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A12435846F8F21ECE1974D3 /* MWBStream.swift */; };
 		B1176C9D9A9ECB03C78A8E84 /* TransferShelf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 408AED193DA346DA2AE131BD /* TransferShelf.swift */; };
+		B176968CF91AFA0750BDEECF /* CursorLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41FEFCAE973A4C3083CCA64D /* CursorLock.swift */; };
 		B866ECFC5F27A0CC86BBF1D5 /* LogConsoleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D47E22D738AA3E976CAABEEA /* LogConsoleView.swift */; };
 		BA75D45BEEADD1D7385882F7 /* KeyboardSharingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB54F6FEE423B8D6EDCE4734 /* KeyboardSharingTests.swift */; };
 		C3DCD1B407ECAEEC90C2A360 /* PowerManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13B891CA69B4D7427528E869 /* PowerManager.swift */; };
@@ -65,11 +68,14 @@
 		CC267C04F6FF618345CC0034 /* SharingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD418539E289B104BF8BB6D9 /* SharingTests.swift */; };
 		CC2CC9FB9EE4D62DB15AF5BC /* EdgeDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B6D67D28EBEA0FA49E5298B /* EdgeDetector.swift */; };
 		CFE1E639B8EE27C95E6A6BB0 /* TransferPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C50B6B5B061AC4E9EEDEB9 /* TransferPanel.swift */; };
+		DB3EF0CBD426C72EB5BEC0F4 /* MessageQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54F88723902ABD3F3D02FE45 /* MessageQueueTests.swift */; };
 		E12A08B0CE7DE8092399D6AD /* SettingsWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0B03D6DF490960A2425D804 /* SettingsWindow.swift */; };
+		E39B43EB02FE219906A7AEE0 /* CursorLockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BCAF9650762F7B83597597D /* CursorLockTests.swift */; };
 		EB7419B49AED2277129F5FE9 /* Layout.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7C86AB7BF323993E55C3A40 /* Layout.swift */; };
 		F52B1CFAF4C2B16AA8069156 /* MWBIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 38D39D8332453DC6C5AC7277 /* MWBIcon.icon */; };
 		F7D5A459E12B63878D2424C4 /* ByteCursor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 676BE94EF4A7FFFC85A6EFCC /* ByteCursor.swift */; };
 		FCE9268C1E202E29A1543221 /* LegacyCipher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D0653846D880F6800D3AF75 /* LegacyCipher.swift */; };
+		FD4EEA058C49FE684C99A48F /* MouseButtonDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97201D5E21B8B8004D0D098E /* MouseButtonDiagnostics.swift */; };
 		FE988D34BABCD3A73AD97BBD /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C99E0500DC51D1376645C1E2 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -91,6 +97,7 @@
 		15531B7A6626F2D04E44BF21 /* VersionChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionChecker.swift; sourceTree = "<group>"; };
 		20CB5DED2894F0AB4B6B13BD /* HandoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HandoffTests.swift; sourceTree = "<group>"; };
 		2B6D67D28EBEA0FA49E5298B /* EdgeDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeDetector.swift; sourceTree = "<group>"; };
+		2BCAF9650762F7B83597597D /* CursorLockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorLockTests.swift; sourceTree = "<group>"; };
 		2FA600A533BC3DD7BCCFB11F /* MWBConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MWBConstants.swift; sourceTree = "<group>"; };
 		301AE8381DA1536DC4A155D5 /* PackageDeduplicator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PackageDeduplicator.swift; sourceTree = "<group>"; };
 		36D952EC15849C08963EF86F /* AdvancedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedView.swift; sourceTree = "<group>"; };
@@ -99,14 +106,17 @@
 		3AD44787392CBF521393D9A4 /* PointerRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointerRoutingTests.swift; sourceTree = "<group>"; };
 		3FD5387313A7FCD8B6885B73 /* ClipboardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardManager.swift; sourceTree = "<group>"; };
 		408AED193DA346DA2AE131BD /* TransferShelf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferShelf.swift; sourceTree = "<group>"; };
+		41FEFCAE973A4C3083CCA64D /* CursorLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorLock.swift; sourceTree = "<group>"; };
 		44757A274942A16843F68B9E /* LayoutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutView.swift; sourceTree = "<group>"; };
 		4B4462AE53F365CE3387B40E /* ClipboardCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardCodec.swift; sourceTree = "<group>"; };
 		4DA5714D75003D2FD578D32A /* SettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsStore.swift; sourceTree = "<group>"; };
 		514D7771D49FDE48E77ECC87 /* MouseSharingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseSharingTests.swift; sourceTree = "<group>"; };
 		532350C7AC85C85393B9834E /* AuthenticatedStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthenticatedStream.swift; sourceTree = "<group>"; };
+		54F88723902ABD3F3D02FE45 /* MessageQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageQueueTests.swift; sourceTree = "<group>"; };
 		59334291F885148BC161FCE2 /* MWBKeyboardData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MWBKeyboardData.swift; sourceTree = "<group>"; };
 		641FE17D9AFE54ED91ED5FE1 /* ClipboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardView.swift; sourceTree = "<group>"; };
 		676BE94EF4A7FFFC85A6EFCC /* ByteCursor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ByteCursor.swift; sourceTree = "<group>"; };
+		68D98CB555F5191F462ED061 /* CursorFocusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorFocusTests.swift; sourceTree = "<group>"; };
 		6D0653846D880F6800D3AF75 /* LegacyCipher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LegacyCipher.swift; sourceTree = "<group>"; };
 		75495B2DED788CF3D15C2360 /* MWBClientTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MWBClientTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		76E28C3600C4DDEBFAE0766D /* InputController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputController.swift; sourceTree = "<group>"; };
@@ -116,10 +126,12 @@
 		89EE3D0967E9DA60F1048CEB /* FileTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileTransfer.swift; sourceTree = "<group>"; };
 		8A12435846F8F21ECE1974D3 /* MWBStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MWBStream.swift; sourceTree = "<group>"; };
 		90CF48864FCE733E195625FD /* MWBClient.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MWBClient.entitlements; sourceTree = "<group>"; };
+		97201D5E21B8B8004D0D098E /* MouseButtonDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MouseButtonDiagnostics.swift; sourceTree = "<group>"; };
 		9B0CEC22E5C2418C8A31BCA3 /* MachineID.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachineID.swift; sourceTree = "<group>"; };
 		A0C50B6B5B061AC4E9EEDEB9 /* TransferPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferPanel.swift; sourceTree = "<group>"; };
 		A1BBC2304145EBEC609D6A75 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		A26795837B7EC4F86C491C10 /* InputInjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputInjection.swift; sourceTree = "<group>"; };
+		A58E650CB9DAE4AF4DA76F3B /* CursorFocus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorFocus.swift; sourceTree = "<group>"; };
 		AB222A87194D78042767C39F /* MWBMouseData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MWBMouseData.swift; sourceTree = "<group>"; };
 		AE09E447C777581836F67970 /* Logger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Logger.swift; sourceTree = "<group>"; };
 		AE87B0DA1C8247ECB21E9F07 /* ScreenInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenInfo.swift; sourceTree = "<group>"; };
@@ -194,8 +206,11 @@
 			isa = PBXGroup;
 			children = (
 				7B8F1C142ACD6CF08417623C /* ControlTests.swift */,
+				68D98CB555F5191F462ED061 /* CursorFocusTests.swift */,
+				2BCAF9650762F7B83597597D /* CursorLockTests.swift */,
 				20CB5DED2894F0AB4B6B13BD /* HandoffTests.swift */,
 				DB54F6FEE423B8D6EDCE4734 /* KeyboardSharingTests.swift */,
+				54F88723902ABD3F3D02FE45 /* MessageQueueTests.swift */,
 				514D7771D49FDE48E77ECC87 /* MouseSharingTests.swift */,
 				D1A4BFB70A5F366A755067F4 /* PasteboardTests.swift */,
 				3AD44787392CBF521393D9A4 /* PointerRoutingTests.swift */,
@@ -248,6 +263,8 @@
 			isa = PBXGroup;
 			children = (
 				38072E593B19653EDDDE1942 /* CursorCapture.swift */,
+				A58E650CB9DAE4AF4DA76F3B /* CursorFocus.swift */,
+				41FEFCAE973A4C3083CCA64D /* CursorLock.swift */,
 				2B6D67D28EBEA0FA49E5298B /* EdgeDetector.swift */,
 				085ADDFADFBF1882F0D20AE9 /* InputCapture.swift */,
 				76E28C3600C4DDEBFAE0766D /* InputController.swift */,
@@ -292,6 +309,7 @@
 				F6F9864510D8CBAA58C7776F /* LegacyStream.swift */,
 				7CE6C435E9FA01FB542F1806 /* MessageLink.swift */,
 				84CCD70B5B1E8BF459D0F544 /* MessageQueue.swift */,
+				97201D5E21B8B8004D0D098E /* MouseButtonDiagnostics.swift */,
 				8A12435846F8F21ECE1974D3 /* MWBStream.swift */,
 				C2F38E9FDB3A364CEC11978A /* NetworkManager.swift */,
 				D2093F8AC898D837FA74C5FD /* NetworkPolicy.swift */,
@@ -460,8 +478,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				7A19EA7E2FE4BBF8E246C66E /* ControlTests.swift in Sources */,
+				0724FA395B0D0026CD3B256F /* CursorFocusTests.swift in Sources */,
+				E39B43EB02FE219906A7AEE0 /* CursorLockTests.swift in Sources */,
 				568F032DAF5B52D12FBEC634 /* HandoffTests.swift in Sources */,
 				BA75D45BEEADD1D7385882F7 /* KeyboardSharingTests.swift in Sources */,
+				DB3EF0CBD426C72EB5BEC0F4 /* MessageQueueTests.swift in Sources */,
 				88C519A8217E70C31E958DDE /* MouseSharingTests.swift in Sources */,
 				26DADE639D69E8953FD086CE /* PasteboardTests.swift in Sources */,
 				62434ABEA34A19BE6F2AF0EA /* PointerRoutingTests.swift in Sources */,
@@ -485,6 +506,8 @@
 				49B80F2968571D548F8D1F7B /* ClipboardView.swift in Sources */,
 				805EB3CA3399A58A45A7BC04 /* ConnectionView.swift in Sources */,
 				58E3A902AC3EB2B0BC37A30A /* CursorCapture.swift in Sources */,
+				03B21CDEB3B69375F49AB647 /* CursorFocus.swift in Sources */,
+				B176968CF91AFA0750BDEECF /* CursorLock.swift in Sources */,
 				C413574A08D72F84CC16B0A9 /* DragDropManager.swift in Sources */,
 				85412DE859A06DC17D3ED0B2 /* DraggableFile.swift in Sources */,
 				CC2CC9FB9EE4D62DB15AF5BC /* EdgeDetector.swift in Sources */,
@@ -511,6 +534,7 @@
 				14477F5DF0DD5ABC011F0BFD /* MachineID.swift in Sources */,
 				5F0FE07C50E7D2F903A78C56 /* MessageLink.swift in Sources */,
 				471D9179F8CBCE71992951AB /* MessageQueue.swift in Sources */,
+				FD4EEA058C49FE684C99A48F /* MouseButtonDiagnostics.swift in Sources */,
 				86984B4B9B7BDF070488D91D /* NetworkManager.swift in Sources */,
 				40990B6AEE0A5AC722B9EB2B /* NetworkPolicy.swift in Sources */,
 				2115B5C705F7B788A886C7AC /* PackageDeduplicator.swift in Sources */,

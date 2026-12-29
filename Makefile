@@ -40,9 +40,12 @@ run: build
 open:
 	open "$(APP)"
 
-.PHONY: test interop
+.PHONY: test interop benchmark
 test:
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -destination 'platform=macOS' test
 
 interop:
 	POWERTOYS_ROOT="$(abspath $(or $(POWERTOYS_ROOT),reference/PowerToys))" bash Interop/run.sh
+
+benchmark:
+	POWERTOYS_ROOT="$(abspath $(or $(POWERTOYS_ROOT),reference/PowerToys))" bash Interop/run.sh --benchmark

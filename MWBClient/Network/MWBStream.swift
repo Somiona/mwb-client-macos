@@ -25,6 +25,7 @@ enum ClipboardEnd: Sendable {
 /// The session selects the adapter once, for both listeners and outbound connections.
 protocol MWBStream: Actor {
     static var maxPayload: Int { get }
+    static var inlineBatchIntervalDuringInput: Duration? { get }
     nonisolated var socket: NWConnection { get }
     var channel: Channel { get }
     var input: StreamInput { get set }
@@ -39,6 +40,8 @@ protocol MWBStream: Actor {
 }
 
 extension MWBStream {
+    static var inlineBatchIntervalDuringInput: Duration? { nil }
+
     static func open(_ socket: NWConnection, role: Role, channel: Channel, key: String) async throws -> Self {
         let deadline = socket.deadline(10)
         defer { deadline.cancel() }

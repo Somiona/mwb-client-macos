@@ -127,7 +127,11 @@ final class InputInjection {
                 event.setIntegerValueField(.mouseEventDeltaY, value: Int64(point.y - current.y))
                 post(event)
             }
-            if draw { drawCursor(at: point) } else { cursor?.orderOut(nil) }
+            if draw {
+                drawCursor(at: point)
+            } else if let cursor, cursor.isVisible {
+                cursor.orderOut(nil)
+            }
         case .button(let button, let down):
             if down { beginPress(button) } else { endPress(button) }
         case .scroll(let delta, let horizontal):
@@ -212,7 +216,8 @@ final class InputInjection {
             panel.contentView = NSImageView(image: NSCursor.arrow.image)
             cursor = panel
         }
-        cursor?.setFrameTopLeftPoint(CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y))
-        cursor?.orderFrontRegardless()
+        guard let cursor else { return }
+        cursor.setFrameTopLeftPoint(CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y))
+        if !cursor.isVisible { cursor.orderFrontRegardless() }
     }
 }

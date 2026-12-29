@@ -43,47 +43,55 @@ struct EdgeDetector: Sendable {
         if remote { motion.clearHistory() }
     }
 
-    mutating func trackRelative(_ sample: PointerSample, now: ContinuousClock.Instant) -> CGPoint {
-        motion.record(sample, local: false, relative: true, now: now)
-    }
-
-    // While controlling an absolute peer, integrate device travel in the
-    // primary-screen space used by PowerToys. Never integrate a parking warp.
-    mutating func track(
-        _ sample: PointerSample, canCross: Bool, blockCorners: Bool, now: ContinuousClock.Instant
+    mutating func trackLocal(
+        _ sample: PointerSample, canCross: Bool, blockCorners: Bool, learnGain: Bool, now: ContinuousClock.Instant
     ) -> Crossing? {
-        let previous = remote ? desktop.virtualPixel(location) : motion.lastLocal
-        let delta = motion.record(sample, local: !remote, relative: false, now: now)
-        if remote {
-            location = CGPoint(
-                x: location.x + delta.x * 65535 / desktop.primary.width,
-                y: location.y + delta.y * 65535 / desktop.primary.height
-            ).clamped
-        } else {
-            location = desktop.normalized(sample.position)
-        }
+        let previous = motion.lastLocal
+        motion.recordLocal(sample, learnGain: learnGain, now: now)
+        location = desktop.normalized(sample.position)
         guard canCross, let next = crossing(at: sample.position, blockCorners: blockCorners) else {
             contact.cancel()
             return nil
         }
-        // Use points for distances and device movement for direction. At a
-        // clamped edge the system cursor can report just the tangential axis.
-        let travel = remote || next.edge.outward(sample.delta) == 0 ? delta : sample.delta
+        // At a clamped edge the system may report just the tangential axis.
+        let travel = next.edge.outward(sample.delta) == 0 ? sample.deviceDelta : sample.delta
+        return contact.confirms(
+            next.edge, from: previous, in: desktop.bounds, direction: sample.deviceDelta, travel: travel, now: now
+        ) ? next : nil
+    }
+
+    mutating func trackRelative(_ counts: CGPoint, now: ContinuousClock.Instant) {
+        motion.recordRelative(counts, now: now)
+    }
+
+    // While controlling an absolute peer, integrate device travel in the
+    // primary-screen space used by PowerToys. Never integrate a parking warp.
+    mutating func trackAbsolute(
+        _ counts: CGPoint, canCross: Bool, blockCorners: Bool, now: ContinuousClock.Instant
+    ) -> Crossing? {
+        let previous = location
+        let delta = motion.scaled(counts)
+        location = CGPoint(
+            x: location.x + delta.x * 65535 / desktop.primary.width,
+            y: location.y + delta.y * 65535 / desktop.primary.height
+        ).clamped
+        guard canCross, let edge = desktop.virtualEdge(at: location, blockCorners: blockCorners),
+            let target = layout.neighbor(of: destination, toward: edge)
+        else {
+            contact.cancel()
+            return nil
+        }
         guard contact.confirms(
-            next.edge, from: previous, in: remote ? desktop.primary : desktop.bounds,
-            direction: delta, travel: travel, now: now)
+            edge, from: desktop.virtualPixel(previous), in: desktop.primary, direction: delta, travel: delta, now: now)
         else { return nil }
-        return next
+        return (target, desktop.landing(from: edge, at: location, virtual: true), edge)
     }
 
     func crossing(at point: CGPoint, blockCorners: Bool) -> Crossing? {
-        guard destination != .all else { return nil }
-        let boundary = remote
-            ? desktop.virtualEdge(at: location, blockCorners: blockCorners)
-            : desktop.edge(at: point, blockCorners: blockCorners)
-        guard let edge = boundary, let target = layout.neighbor(of: destination, toward: edge) else { return nil }
-        let position = remote ? location : desktop.normalized(point)
-        return (target, desktop.landing(from: edge, at: position, virtual: remote), edge)
+        guard destination == local.id, let edge = desktop.edge(at: point, blockCorners: blockCorners),
+            let target = layout.neighbor(of: destination, toward: edge)
+        else { return nil }
+        return (target, desktop.landing(from: edge, at: desktop.normalized(point)), edge)
     }
 
     // NextMachine carries a landing point without an explicit direction.

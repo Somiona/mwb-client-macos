@@ -5,12 +5,12 @@ protocol PendingMessage: Sendable {
     func coalesced(with newer: Self) -> Self?
 }
 
-// One consumer, multiple producers. Wake the consumer on the empty-to-nonempty
-// transition. The only move eligible for replacement is the unconsumed tail.
+// One consumer, multiple producers. Only the unconsumed tail can be replaced.
 final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
     private struct Buffer: Sendable {
         var pending = RingBuffer<Element>()
         var finished = false
+        var waiting = false
     }
 
     private let buffer = OSAllocatedUnfairLock(initialState: Buffer())
@@ -21,10 +21,11 @@ final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
         let result = buffer.withLock { state -> (accepted: Bool, notify: Bool) in
             guard !state.finished else { return (false, false) }
             if state.pending.replaceLast({ $0.coalesced(with: value) }) { return (true, false) }
-            let count = state.pending.count
-            guard count < 2048 else { return (false, false) }
+            guard state.pending.count < 2048 else { return (false, false) }
             state.pending.append(value)
-            return (true, count == 0)
+            let notify = state.waiting
+            state.waiting = false
+            return (true, notify)
         }
         if result.notify { wake.continuation.yield(()) }
         return result.accepted
@@ -32,6 +33,16 @@ final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
 
     func pop(when eligible: @Sendable (Element) -> Bool) -> Element? {
         buffer.withLock { $0.pending.popFirst(when: eligible) }
+    }
+
+    // Check and arm under one lock. While a write is in flight the next
+    // iteration will read the queue directly, without a buffered wakeup.
+    private func takeOrWait() -> Element? {
+        buffer.withLock { state in
+            if let value = state.pending.popFirst() { return value }
+            state.waiting = true
+            return nil
+        }
     }
 
     func finish(with last: Element? = nil) {
@@ -52,7 +63,7 @@ final class MessageQueue<Element: PendingMessage>: AsyncSequence, Sendable {
         // scheduled, particularly when AppKit is busy with a window update.
         mutating func next(isolation actor: isolated (any Actor)?) async -> Element? {
             while !Task.isCancelled {
-                if let value = queue.pop(when: { _ in true }) { return value }
+                if let value = queue.takeOrWait() { return value }
                 let ended: Bool
                 if #available(macOS 15, *) {
                     ended = await signal.next(isolation: actor) == nil

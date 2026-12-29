@@ -32,7 +32,6 @@ struct PointerMotion: Sendable {
 
     private var history = RingBuffer<Sample>()
     private var gain: CGFloat = 1
-    private var cursorOnlyReports = 0
     private(set) var lastLocal: CGPoint?
     static let confirmation: Duration = .milliseconds(10)
 
@@ -52,41 +51,38 @@ struct PointerMotion: Sendable {
         }
         clearHistory()
         lastLocal = nil
-        cursorOnlyReports = 0
     }
 
     mutating func clearHistory() {
         while history.popFirst() != nil {}
     }
 
-    mutating func record(
-        _ sample: PointerSample, local: Bool, relative: Bool, now: ContinuousClock.Instant
-    ) -> CGPoint {
+    mutating func recordLocal(_ sample: PointerSample, learnGain: Bool, now: ContinuousClock.Instant) {
         let raw = sample.deviceDelta
+        defer { lastLocal = sample.position }
+        // Relative mode forwards raw counts, so it only needs the previous
+        // local position for edge confirmation.
+        guard learnGain, raw != .zero else { return }
         let cursor = sample.delta
         var scale: CGFloat?
-        if raw != .zero {
-            cursorOnlyReports = 0
-            if local, let last = lastLocal {
-                let travel = CGPoint(x: sample.position.x - last.x, y: sample.position.y - last.y)
-                // Exclude clamped motion, synthetic jumps and a reversal on either axis.
-                if travel.distance(to: cursor) < 1.5, raw.x * cursor.x >= 0, raw.y * cursor.y >= 0 {
-                    let factor = (raw.x * cursor.x + raw.y * cursor.y) / (raw.x * raw.x + raw.y * raw.y)
-                    if (0.125...8).contains(factor) { scale = factor }
-                }
+        if let last = lastLocal {
+            let travel = CGPoint(x: sample.position.x - last.x, y: sample.position.y - last.y)
+            // Exclude clamped motion, synthetic jumps and a reversal on either axis.
+            if travel.distance(to: cursor) < 1.5, raw.x * cursor.x >= 0, raw.y * cursor.y >= 0 {
+                let factor = (raw.x * cursor.x + raw.y * cursor.y) / (raw.x * raw.x + raw.y * raw.y)
+                if (0.125...8).contains(factor) { scale = factor }
             }
-        } else if cursor != .zero {
-            cursorOnlyReports = min(2, cursorOnlyReports + 1)
         }
-        // Do not let a single cursor-only warp drive the peer. Fall back on
-        // sustained input if the user changes to a cursor-only device.
-        let motion = cursorOnlyReports == 2 ? cursor : raw
-        if local { lastLocal = sample.position }
-        if motion != .zero {
-            history.append(Sample(time: now, delta: motion, gain: scale), keepingLast: 16)
-        }
-        if local || relative || raw == .zero { return motion }
-        return CGPoint(x: raw.x * gain, y: raw.y * gain)
+        history.append(Sample(time: now, delta: raw, gain: scale), keepingLast: 16)
+    }
+
+    // Only relative mode receives NextMachine replies that need evidence.
+    mutating func recordRelative(_ counts: CGPoint, now: ContinuousClock.Instant) {
+        history.append(Sample(time: now, delta: counts, gain: nil), keepingLast: 16)
+    }
+
+    func scaled(_ counts: CGPoint) -> CGPoint {
+        CGPoint(x: counts.x * gain, y: counts.y * gain)
     }
 
     /// NextMachine has no correlation ID for the move that prompted it.

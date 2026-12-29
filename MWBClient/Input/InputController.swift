@@ -39,7 +39,8 @@ final class InputController {
         self.switched = switched
         self.injection = injection
         router = OSAllocatedUnfairLock(
-            initialState: InputRouter(options: settings.options, desktop: desktop, submit: submit))
+            initialState: InputRouter(
+                options: settings.options, desktop: desktop, cursorLock: cursor.positionLock, submit: submit))
         drag = DragDropManager(submit: submit, onNativeDrop: cursor.enterPanel)
         drag.onDropVisibilityChanged = { [router] visible in router.withLock { $0.showingDrop = visible } }
         NotificationCenter.default.addObserver(
@@ -93,6 +94,12 @@ final class InputController {
         releaseIncoming()
     }
 
+    func refreshConnections() {
+        router.withLock { $0.refreshConnections() }
+        flush()
+        releaseIncoming()
+    }
+
     func displaysChanged() {
         desktop = .current()
         let current = desktop
@@ -136,7 +143,6 @@ final class InputController {
                 let nativeDrag = drag.park(at: point, hide: options.hideCursor)
                 cursor.capture(at: point, hide: options.hideCursor, nativeDrag: nativeDrag)
             case .land(let point): cursor.release(at: point)
-            case .recenter(let point): cursor.maintain(at: point)
             case .switched(let target):
                 if router.withLock({ $0.route.generation == visit }) { switched(target) }
             case .press: drag.press()
@@ -162,11 +168,16 @@ final class InputController {
 
     func refreshFullscreen() {
         fullscreenCheck?.cancel()
-        let app = NSWorkspace.shared.frontmostApplication
-        let exceptions = options.fullscreenExceptions.lowercased().split(whereSeparator: \.isWhitespace)
-        guard options.blockFullscreen, let app,
-            !exceptions.contains(Substring(app.bundleIdentifier?.lowercased() ?? ""))
-        else {
+        guard options.blockFullscreen, let app = NSWorkspace.shared.frontmostApplication else {
+            router.withLock { $0.fullscreenBlocked = false }
+            return
+        }
+        let exceptions = options.fullscreenExceptions
+        if !exceptions.isEmpty, let bundle = app.bundleIdentifier,
+            exceptions.split(whereSeparator: \.isWhitespace).contains(where: {
+                $0.caseInsensitiveCompare(bundle) == .orderedSame
+            })
+        {
             router.withLock { $0.fullscreenBlocked = false }
             return
         }

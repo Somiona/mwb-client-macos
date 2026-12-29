@@ -3,8 +3,8 @@ import AppKit
 @MainActor
 protocol CursorControl: AnyObject {
     var position: CGPoint { get }
+    var positionLock: CursorLock { get }
     func capture(at point: CGPoint, hide: Bool, nativeDrag: Bool)
-    func maintain(at point: CGPoint)
     func enterPanel()
     func release(at point: CGPoint)
     func park(at point: CGPoint)
@@ -13,34 +13,76 @@ protocol CursorControl: AnyObject {
 @MainActor
 final class CursorCapture: CursorControl {
     var position: CGPoint { .pointer }
-    private let panel = CursorPanel(view: CursorView())
-    private var hiddenAt: CGPoint?
+    let positionLock = CursorLock()
+    private let panel = CursorPanel(view: CursorView(), acceptsFocus: true)
+    private lazy var focus = CursorFocus(panel: panel)
+    private var parkedAt: CGPoint?
+    private var waitingForDrop = false
     private var detached = false
     private var systemHidden = false
 
-    func capture(at point: CGPoint, hide: Bool, nativeDrag: Bool) {
-        if hide {
-            hiddenAt = point
-            panel.park(at: point, hide: true)
-        } else {
-            showCursor()
-        }
+    init() {
+        let center = NotificationCenter.default
+        center.addObserver(
+            self, selector: #selector(becameActive), name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        center.addObserver(
+            self, selector: #selector(resigning), name: NSApplication.willResignActiveNotification, object: NSApp)
+    }
 
-        park(at: point)
-        if NSApp.isActive && !detached {
-            detached = CGAssociateMouseAndMouseCursorPosition(0) == .success
-        }
+    func capture(at point: CGPoint, hide: Bool, nativeDrag: Bool) {
+        parkedAt = point
+        waitingForDrop = nativeDrag
         if hide {
+            panel.park(at: point, hide: true)
             CursorView.invisible.set()
-            if !systemHidden { systemHidden = CGDisplayHideCursor(CGMainDisplayID()) == .success }
             if !nativeDrag { enterPanel() }
+        } else {
+            releaseSystemCursor()
+            focus.end()
+            showCursor()
+            acquireSystemCursor()
+        }
+    }
+
+    @objc private func becameActive() {
+        focus.becameActive()
+        acquireSystemCursor()
+    }
+
+    @objc private func resigning() {
+        focus.resigned()
+        releaseSystemCursor()
+        if let point = parkedAt { positionLock.setDetached(false, at: point) }
+    }
+
+    private func acquireSystemCursor() {
+        guard let point = parkedAt, !waitingForDrop, NSApp.isActive else { return }
+        if !detached { detached = CGAssociateMouseAndMouseCursorPosition(0) == .success }
+        positionLock.setDetached(detached, at: point)
+        guard panel.view.hidesPointer else { return }
+        CursorView.invisible.set()
+        if !systemHidden { systemHidden = CGDisplayHideCursor(CGMainDisplayID()) == .success }
+    }
+
+    private func releaseSystemCursor() {
+        if detached {
+            CGAssociateMouseAndMouseCursorPosition(1)
+            detached = false
+        }
+        if systemHidden {
+            CGDisplayShowCursor(CGMainDisplayID())
+            systemHidden = false
         }
     }
 
     // A warp alone never sends mouseEntered. Hand hover to our panel once,
     // below the HID tap, after any native drag has given up the cursor.
     func enterPanel() {
-        if let hiddenAt { hover(at: hiddenAt) }
+        guard let point = parkedAt, panel.view.hidesPointer else { return }
+        waitingForDrop = false
+        acquireSystemCursor()
+        hover(at: point)
+        focus.begin()
     }
 
     private func hover(at point: CGPoint) {
@@ -52,54 +94,50 @@ final class CursorCapture: CursorControl {
         hover?.post(tap: .cgSessionEventTap)
     }
 
-    func maintain(at point: CGPoint) {
-        // Tap events describe proposed cursor locations, even when consumed.
-        // Only correct actual drift instead of warping on every input report.
-        guard !detached, position.distance(to: point) > 2 else { return }
-        park(at: point)
-        if hiddenAt != nil { CursorView.invisible.set() }
-    }
-
     func park(at point: CGPoint) {
-        CGWarpMouseCursorPosition(point)
+        positionLock.place(at: point)
     }
 
     func release(at point: CGPoint) {
-        park(at: point)
-        if detached {
-            CGAssociateMouseAndMouseCursorPosition(1)
-            detached = false
-        }
+        guard positionLock.place(at: point) else { return }
+        parkedAt = nil
+        waitingForDrop = false
+        releaseSystemCursor()
+        focus.end()
         showCursor()
         hover(at: point)
     }
 
     private func showCursor() {
-        if hiddenAt != nil {
-            hiddenAt = nil
-            panel.view.hidesPointer = false
-            panel.orderOut(nil)
+        if panel.view.hidesPointer {
+            panel.dismiss()
             NSCursor.arrow.set()
-        }
-        if systemHidden {
-            CGDisplayShowCursor(CGMainDisplayID())
-            systemHidden = false
         }
     }
 }
 
-// Both the parking surface and the native drop destination must own the
-// cursor without activating the app or taking keyboard focus.
+// Only the parking surface may accept focus. The drop destination must leave
+// the native drag session with Finder until it has received the mouse-up.
 @MainActor
 final class CursorPanel: NSPanel {
     let view: CursorView
+    private let acceptsFocus: Bool
+    private var dismissal: Task<Void, Never>?
+    override var canBecomeKey: Bool { acceptsFocus }
+    override var canBecomeMain: Bool { acceptsFocus }
 
-    init(view: CursorView, side: CGFloat = 96, level: NSWindow.Level = .popUpMenu) {
+    init(
+        view: CursorView, side: CGFloat = 96, level: NSWindow.Level = .popUpMenu,
+        acceptsFocus: Bool = false
+    ) {
         self.view = view
+        self.acceptsFocus = acceptsFocus
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: side, height: side),
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            styleMask: acceptsFocus ? [.borderless] : [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
         hasShadow = false
+        animationBehavior = .none
         acceptsMouseMovedEvents = true
         hidesOnDeactivate = false
         isOpaque = false
@@ -107,15 +145,41 @@ final class CursorPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         self.level = level
         contentView = view
+        if acceptsFocus {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(didResign), name: NSApplication.didResignActiveNotification, object: NSApp)
+        }
     }
 
     func park(at point: CGPoint, hide: Bool) {
+        dismissal?.cancel()
+        dismissal = nil
+        ignoresMouseEvents = false
         view.hidesPointer = hide
         setFrameOrigin(
             CGPoint(
                 x: point.x - frame.width / 2,
                 y: CGDisplayBounds(CGMainDisplayID()).height - point.y - frame.height / 2))
         orderFrontRegardless()
+    }
+
+    func dismiss() {
+        view.hidesPointer = false
+        ignoresMouseEvents = true
+        guard NSApp.isActive, isKeyWindow else { return orderOut(nil) }
+        // Ordering out the key panel while we still own foreground can bring
+        // Settings forward. Wait for deactivation, bounded if the owner quit.
+        dismissal = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled { self?.orderOut(nil) }
+        }
+    }
+
+    @objc private func didResign() {
+        guard dismissal != nil else { return }
+        dismissal?.cancel()
+        dismissal = nil
+        orderOut(nil)
     }
 }
 

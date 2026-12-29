@@ -71,6 +71,50 @@ final class PointerRoutingTests: XCTestCase {
         XCTAssertTrue(drain().isEmpty)
     }
 
+    func testCursorOnlySourceCannotLockItselfOutAtTheEdge() {
+        var state = router(wrap: true)
+        let start = ContinuousClock.Instant.now
+        for index in 0..<20 {
+            let point = index == 0 ? CGPoint(x: 1915, y: 270) : right
+            let move = move(point, 0, cursor: CGPoint(x: 8, y: 0))
+            XCTAssertEqual(state.physical(move, now: start + .milliseconds(index * 5)), .pass)
+        }
+        XCTAssertEqual(state.physical(button(0, down: true)), .pass)
+        XCTAssertEqual(state.physical(button(0, down: false)), .pass)
+        XCTAssertFalse(state.route.remote)
+        XCTAssertTrue(drain().isEmpty)
+    }
+
+    func testReversingInsideWindowsUsesOnlyHardwareTravelEvenOutsideTheParkingPanel() {
+        for relative in [false, true] {
+            for wrap in [false, true] {
+                var state = router(relative: relative, wrap: wrap)
+                let t = ContinuousClock.Instant.now
+                _ = state.physical(move(CGPoint(x: 1913, y: 270), 3), now: t)
+                _ = state.physical(move(right, 10), now: t + .milliseconds(2))
+                let entry = state.route.location
+                _ = state.takeActions()
+                for i in 0..<90 {
+                    let dx = i < 60 ? 5 : -5
+                    let drift = CGPoint(x: i < 60 ? 1919 : 1912 - 5 * (i - 59), y: 270)
+                    let sample = move(drift, dx, cursor: CGPoint(x: -1800, y: 900))
+                    XCTAssertEqual(state.physical(sample, now: t + .milliseconds(5 + 4 * i)), .consume)
+                }
+                XCTAssertEqual(state.route.destination, pc.id)
+                XCTAssertTrue(state.takeActions().isEmpty)
+                let moves = drain().map(MouseData.init(from:))
+                XCTAssertEqual(moves.count, 91)
+                if relative {
+                    XCTAssertEqual(moves.compactMap(\.relativeDelta).reduce(0) { $0 + $1.x }, 150)
+                    XCTAssertTrue(moves.compactMap(\.relativeDelta).allSatisfy { $0.y == 0 })
+                } else {
+                    XCTAssertEqual(state.route.location.x, entry.x + 150 * 65535 / screen.width, accuracy: 0.01)
+                    XCTAssertEqual(state.route.location.y, entry.y)
+                }
+            }
+        }
+    }
+
     func testAbsoluteMotionExcludesParkingAndCanReturnQuickly() throws {
         for wrap in [false, true] {
             var state = router(wrap: wrap)
@@ -218,6 +262,35 @@ final class PointerRoutingTests: XCTestCase {
         XCTAssertEqual(state.route.location.y, start.y)
     }
 
+    func testChangingModesResetsGainAndReturnEvidence() throws {
+        var state = router(wrap: true)
+        let t = ContinuousClock.Instant.now
+        _ = state.physical(move(CGPoint(x: 100, y: 100), 1), now: t)
+        _ = state.physical(move(CGPoint(x: 104, y: 100), 2, cursor: CGPoint(x: 4, y: 0)), now: t + .milliseconds(1))
+        state.switchTo(pc.id, now: t + .milliseconds(2))
+        _ = state.physical(move(right, -3), now: t + .milliseconds(3))
+        XCTAssertEqual(state.route.location.x, 32768 - 6 * 65535 / screen.width, accuracy: 0.01)
+
+        var settings = state.options
+        settings.relative = true
+        state.configure(settings)
+        XCTAssertFalse(state.route.remote)
+        state.switchTo(pc.id, now: t + .milliseconds(10))
+        let landing = MouseData(x: 65465, y: 32768, wheelDelta: Int32(bitPattern: settings.local.id.rawValue))
+        state.nextMachine(landing, from: pc, flags: [], now: t + .milliseconds(30))
+        XCTAssertTrue(state.route.remote)
+        _ = state.physical(move(right, -3), now: t + .milliseconds(31))
+        let last = try XCTUnwrap(drain().last)
+        XCTAssertEqual(MouseData(from: last).relativeDelta, CGPoint(x: -3, y: 0))
+
+        settings.relative = false
+        state.configure(settings)
+        XCTAssertFalse(state.route.remote)
+        state.switchTo(pc.id, now: t + .milliseconds(40))
+        _ = state.physical(move(right, 3), now: t + .milliseconds(41))
+        XCTAssertEqual(state.route.location.x, 32768 + 3 * 65535 / screen.width, accuracy: 0.01)
+    }
+
     func testHeldChordIsReleasedBeforeHideAndNeverReplayedOnTheMac() {
         var state = router()
         state.switchTo(pc.id)
@@ -318,21 +391,28 @@ final class PointerRoutingTests: XCTestCase {
         XCTAssertEqual(sent.dropLast().map { MouseData(from: $0).dwFlags }, [0x200, 0x200, 0x204, 0x205])
     }
 
-    func testChangingToCursorOnlyDeviceDoesNotStickOrApplySingleWarp() {
+    func testRepeatedCursorOnlyMotionCannotMoveThePeerOrSwitchBack() {
         for relative in [true, false] {
             var state = router(relative: relative)
             let t = ContinuousClock.Instant.now
             state.switchTo(pc.id, now: t)
             _ = state.physical(move(right, 3), now: t + .milliseconds(3))
-            _ = state.physical(move(right, 0, cursor: CGPoint(x: -950, y: 900)), now: t + .milliseconds(4))
-            _ = state.physical(move(right, 0, cursor: CGPoint(x: 4, y: 0)), now: t + .milliseconds(8))
-            _ = state.physical(move(right, -2), now: t + .milliseconds(12))
+            let location = state.route.location
+            for index in 0..<64 {
+                let warp = CGPoint(x: index == 0 ? -950 : -1919, y: 900)
+                let jump = move(right, 0, cursor: warp)
+                XCTAssertEqual(state.physical(jump, now: t + .milliseconds(4 + index)), .consume)
+            }
+            XCTAssertTrue(state.route.remote)
+            XCTAssertEqual(state.route.location, location)
+            _ = state.physical(move(right, -2), now: t + .milliseconds(70))
             let moves = drain().map(MouseData.init(from:))
+            XCTAssertEqual(moves.count, 3)
             if relative {
-                XCTAssertEqual(moves.compactMap(\.relativeDelta).map(\.x), [3, 4, -2])
+                XCTAssertEqual(moves.compactMap(\.relativeDelta).map(\.x), [3, -2])
             } else {
                 XCTAssertEqual(Set(moves.map(\.y)), [32768])
-                XCTAssertEqual(state.route.location.x, 32768 + 5 * 65535 / screen.width, accuracy: 0.1)
+                XCTAssertEqual(state.route.location.x, 32768 + 65535 / screen.width, accuracy: 0.1)
             }
         }
     }

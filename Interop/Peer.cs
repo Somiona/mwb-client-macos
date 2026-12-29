@@ -64,6 +64,43 @@ if (mac.MachineName != "MAC" || mac.Src is ID.NONE or ID.ALL)
     throw new InvalidDataException("No Mac identification");
 Console.WriteLine($"PASS  PowerToys {ReferenceChannel.Mode} identification");
 
+// Echo full input frames without the fragmentation used by the compatibility tests.
+if (args.Length > 1 && args[1] == "--benchmark")
+{
+    socket.NoDelay = true;
+    var copies = new List<double>();
+    int fragments = 0, interleaved = 0;
+    long started = 0;
+    while (true)
+    {
+        var packet = Read();
+        if (packet.Type == PackageType.ByeBye) break;
+        if (packet.Type == PackageType.ClipboardImage)
+        {
+            if (fragments++ == 0) started = Stopwatch.GetTimestamp();
+            continue;
+        }
+        if (packet.Type == PackageType.ClipboardDataEnd)
+        {
+            if (fragments != (1048576 + 47) / 48) throw new InvalidDataException("Incomplete benchmark image");
+            copies.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            fragments = interleaved = 0;
+            continue;
+        }
+        if (fragments > 0 && ++interleaved > 100)
+            throw new InvalidDataException("PowerToys inline input limit exceeded");
+        if (packet.Type != PackageType.Mouse) continue;
+        if (packet.Src != mac.Src || packet.Des != server)
+            throw new InvalidDataException("Unexpected mouse sender or destination");
+        channel.Write(Frame(new DATA { Type = PackageType.Mouse, Des = mac.Src, Md = packet.Md }));
+    }
+    await client.WaitForExitAsync(timeout.Token);
+    if (client.ExitCode != 0) throw new InvalidDataException("Benchmark failed");
+    if (copies.Count != 5 || fragments != 0) throw new InvalidDataException("Missing benchmark images");
+    Console.WriteLine($"1 MiB images received {copies.Count}, mean {copies.Average():F1} ms");
+    return;
+}
+
 Send(new DATA { Type = PackageType.Keyboard, Des = (ID)456, Kd = new KEYBDDATA { wVk = 0x41 } });
 Send(new DATA { Type = PackageType.Keyboard, Des = mac.Src, Kd = new KEYBDDATA { wVk = 0x42 } });
 var body = "TXT" + string.Concat(Enumerable.Repeat("你好🌏", 25000)) + "{4CFF57F7-BEDD-43d5-AE8F-27A61E886F2F}";
