@@ -67,6 +67,8 @@ final class InputInjection {
     private var lastPosition: CGPoint?
     var position: CGPoint { lastPosition ?? .pointer }
 
+    func holds(_ button: Int) -> Bool { heldButtons.contains { $0.button == button } }
+
     init(post: @escaping (CGEvent) -> Void = { $0.postRemote() }) {
         self.post = post
         source?.localEventsSuppressionInterval = 0

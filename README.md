@@ -20,6 +20,8 @@ Give each computer a unique name of 1–32 printable ASCII characters without sp
 
 In **Screen Layout**, drag computers to swap slots, choose a single row or two rows and set whether the pointer wraps at the outer edge. Empty and offline slots are skipped. Control-click a tile to control that computer, request a screenshot or remove a peer. Use **Refresh** to reconnect the group.
 
+Move through an outside edge to switch computers. You can stop on the last pixel to click or slide along the edge. With **Wrap mouse** enabled, continuing past the far edge can bring you back to the first computer. While you control another computer, the Mac parks its cursor just inside the display you left. Changing the Mac display configuration returns control to the Mac.
+
 | Default shortcut | Action |
 | --- | --- |
 | Control + Option + Escape | Return control to this Mac |

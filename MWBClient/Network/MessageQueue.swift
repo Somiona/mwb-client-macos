@@ -82,9 +82,10 @@ extension NodeCommand: PendingMessage {
 
 extension NodeEvent: PendingMessage {
     func coalesced(with newer: NodeEvent) -> NodeEvent? {
-        guard case .packet(let sender, let first) = self, case .packet(let peer, let second) = newer,
+        guard case .packet(let sender, let first, _) = self,
+            case .packet(let peer, let second, let receivedAt) = newer,
             sender.id == peer.id, let motion = first.coalescedMotion(with: second)
         else { return nil }
-        return .packet(peer, motion)
+        return .packet(peer, motion, receivedAt: receivedAt)
     }
 }

@@ -11,6 +11,7 @@
 		0876E2CA30E7BC0CDA47D5D2 /* KeyboardSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8184F4F21DA9157EED677E1 /* KeyboardSource.swift */; };
 		14477F5DF0DD5ABC011F0BFD /* MachineID.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B0CEC22E5C2418C8A31BCA3 /* MachineID.swift */; };
 		188C72432675028FAD914BDC /* MWBPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDD724BDBFCCDEB3A54D1B66 /* MWBPacket.swift */; };
+		18F3EFF88E6717E598D59733 /* PointerMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC62613E08BE3A210EB38B8F /* PointerMotion.swift */; };
 		1CB4DA06DBBA0F47D454293F /* ScreenInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE87B0DA1C8247ECB21E9F07 /* ScreenInfo.swift */; };
 		2115B5C705F7B788A886C7AC /* PackageDeduplicator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 301AE8381DA1536DC4A155D5 /* PackageDeduplicator.swift */; };
 		21358EEBD4DAC1B201AF0325 /* InputRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B41EF087122071BAC6A9B652 /* InputRouter.swift */; };
@@ -29,6 +30,7 @@
 		5D474965B74691874F7CD6EE /* MWBConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FA600A533BC3DD7BCCFB11F /* MWBConstants.swift */; };
 		5F0FE07C50E7D2F903A78C56 /* MessageLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CE6C435E9FA01FB542F1806 /* MessageLink.swift */; };
 		5FDBEFFC9AE2E858801EEA1A /* ClipboardTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBDDD9686E91DFAB6D759BED /* ClipboardTransfer.swift */; };
+		62434ABEA34A19BE6F2AF0EA /* PointerRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AD44787392CBF521393D9A4 /* PointerRoutingTests.swift */; };
 		641D0DCE57A302CCCE6DD70E /* MWBApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EFFA93B213339C595595EFE7 /* MWBApp.swift */; };
 		64499A7ECAD406E18A70EBDB /* VersionChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15531B7A6626F2D04E44BF21 /* VersionChecker.swift */; };
 		6B48F469ABCF1B59027C8EC8 /* InputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76E28C3600C4DDEBFAE0766D /* InputController.swift */; };
@@ -94,6 +96,7 @@
 		36D952EC15849C08963EF86F /* AdvancedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedView.swift; sourceTree = "<group>"; };
 		38072E593B19653EDDDE1942 /* CursorCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CursorCapture.swift; sourceTree = "<group>"; };
 		38D39D8332453DC6C5AC7277 /* MWBIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = MWBIcon.icon; sourceTree = "<group>"; };
+		3AD44787392CBF521393D9A4 /* PointerRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointerRoutingTests.swift; sourceTree = "<group>"; };
 		3FD5387313A7FCD8B6885B73 /* ClipboardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardManager.swift; sourceTree = "<group>"; };
 		408AED193DA346DA2AE131BD /* TransferShelf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferShelf.swift; sourceTree = "<group>"; };
 		44757A274942A16843F68B9E /* LayoutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutView.swift; sourceTree = "<group>"; };
@@ -128,6 +131,7 @@
 		BDD724BDBFCCDEB3A54D1B66 /* MWBPacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MWBPacket.swift; sourceTree = "<group>"; };
 		C2F38E9FDB3A364CEC11978A /* NetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkManager.swift; sourceTree = "<group>"; };
 		C99E0500DC51D1376645C1E2 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		CC62613E08BE3A210EB38B8F /* PointerMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PointerMotion.swift; sourceTree = "<group>"; };
 		CD418539E289B104BF8BB6D9 /* SharingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingTests.swift; sourceTree = "<group>"; };
 		CEEEF5F4397030843E8D6CC8 /* RingBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RingBuffer.swift; sourceTree = "<group>"; };
 		D15B1EEEA8055CA9C9709DE3 /* ClipboardSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardSession.swift; sourceTree = "<group>"; };
@@ -194,6 +198,7 @@
 				DB54F6FEE423B8D6EDCE4734 /* KeyboardSharingTests.swift */,
 				514D7771D49FDE48E77ECC87 /* MouseSharingTests.swift */,
 				D1A4BFB70A5F366A755067F4 /* PasteboardTests.swift */,
+				3AD44787392CBF521393D9A4 /* PointerRoutingTests.swift */,
 				CD418539E289B104BF8BB6D9 /* SharingTests.swift */,
 			);
 			path = MWBClientTests;
@@ -250,6 +255,7 @@
 				B41EF087122071BAC6A9B652 /* InputRouter.swift */,
 				F8184F4F21DA9157EED677E1 /* KeyboardSource.swift */,
 				FD24509B5BCB183847AFE67F /* KeyCodeMapper.swift */,
+				CC62613E08BE3A210EB38B8F /* PointerMotion.swift */,
 			);
 			path = Input;
 			sourceTree = "<group>";
@@ -458,6 +464,7 @@
 				BA75D45BEEADD1D7385882F7 /* KeyboardSharingTests.swift in Sources */,
 				88C519A8217E70C31E958DDE /* MouseSharingTests.swift in Sources */,
 				26DADE639D69E8953FD086CE /* PasteboardTests.swift in Sources */,
+				62434ABEA34A19BE6F2AF0EA /* PointerRoutingTests.swift in Sources */,
 				CC267C04F6FF618345CC0034 /* SharingTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -508,6 +515,7 @@
 				40990B6AEE0A5AC722B9EB2B /* NetworkPolicy.swift in Sources */,
 				2115B5C705F7B788A886C7AC /* PackageDeduplicator.swift in Sources */,
 				76A1009E1B17824D59069D79 /* PermissionsView.swift in Sources */,
+				18F3EFF88E6717E598D59733 /* PointerMotion.swift in Sources */,
 				C3DCD1B407ECAEEC90C2A360 /* PowerManager.swift in Sources */,
 				97AF73B8F3BDC8D6512B0B8F /* RingBuffer.swift in Sources */,
 				1CB4DA06DBBA0F47D454293F /* ScreenInfo.swift in Sources */,

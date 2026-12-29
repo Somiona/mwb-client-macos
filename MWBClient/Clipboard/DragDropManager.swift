@@ -10,6 +10,7 @@ final class DragDropManager {
     private var file: URL?
     private var provider: MachineID?
     private var dropping: MachineID?
+    var acceptingDrop: Bool { dropping != nil }
     private var afterInspection: (() -> Void)?
     private var decide: ((FileOffer?) -> Bool)?
     private var cleanup: Task<Void, Never>?

@@ -20,7 +20,8 @@ enum NodeEvent: Sendable {
     case peers([Machine], Layout)
     case status(String, String)
     case failure(String)
-    case packet(Machine, MWBPacket)
+    // Local monotonic time, never serialized or compared with a peer clock.
+    case packet(Machine, MWBPacket, receivedAt: ContinuousClock.Instant)
     case clipboard(ClipboardContent, ClipboardAction)
     case clipboardFailure(String)
     case transfer(TransferEvent)
@@ -59,12 +60,14 @@ actor NetworkManager {
     private var running = false
     private var listeners: [Channel: NWListener] = [:]
     private var ready = Set<Channel>()
-    private var workers: [Task<Void, Never>] = []
+    private var sender: Task<Void, Never>?
+    private var maintenance: Task<Void, Never>?
     private var attempts = Set<String>()
     private var addresses: [String: String] = [:]
     private var seedPeer: String?
     private var removed = Set<String>()
     private var sockets: [ObjectIdentifier: NWConnection] = [:]
+    private var readers: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var links: [ObjectIdentifier: MessageLink] = [:]
     private var routes: [MachineID: MessageLink] = [:]
     private var dedup: [MachineID: PackageDeduplicator] = [:]
@@ -110,34 +113,32 @@ actor NetworkManager {
         }
         running = true
         for listener in listeners.values { listener.start(queue: .global(qos: .userInitiated)) }
-        workers = [
-            Task(priority: .high) {
-                for await command in commands {
-                    if !running { break }
-                    handle(command)
+        sender = Task(priority: .high) {
+            for await command in commands { handle(command) }
+        }
+        maintenance = Task {
+            var ticks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                if Task.isCancelled { break }
+                transfers.expire()
+                maintainConnections()
+                ticks += 1
+                if ticks % 12 == 0 {
+                    send(local.announce(active ? .awake : .heartbeat))
+                    active = false
                 }
-            },
-            Task {
-                var ticks = 0
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(5))
-                    if Task.isCancelled { break }
-                    transfers.expire()
-                    maintainConnections()
-                    ticks += 1
-                    if ticks % 12 == 0 {
-                        send(local.announce(active ? .awake : .heartbeat))
-                        active = false
-                    }
-                }
-            },
-        ]
+            }
+        }
     }
 
     func stop() async {
-        running = false
+        maintenance?.cancel()
+        // InputController.stop enqueues releases and HideMouse synchronously.
+        // Drain them into the ordered links before ByeBye closes those links.
         commands.finish()
-        for worker in workers { worker.cancel() }
+        await sender?.value
+        running = false
         for listener in listeners.values { listener.cancel() }
         let pendingTransfers = transfers.connections.values.map(\.worker)
         transfers.reset()
@@ -149,7 +150,11 @@ actor NetworkManager {
             for link in closing { link.socket.cancel() }
         }
         for link in closing { link.finish() }
-        for link in closing { await link.writer.value }
+        for link in closing {
+            await link.writer.value
+            if readers[ObjectIdentifier(link.socket)] != nil { try? await link.socket.closeWrite() }
+        }
+        for link in closing { await readers[ObjectIdentifier(link.socket)]?.value }
         deadline.cancel()
         for socket in sockets.values { socket.cancel() }
         for transfer in pendingTransfers { await transfer.value }
@@ -219,8 +224,9 @@ actor NetworkManager {
     private func openMessage(_ socket: NWConnection, role: Role, host: String = "", expected: String? = nil) {
         let id = ObjectIdentifier(socket)
         sockets[id] = socket
-        Task {
+        readers[id] = Task {
             defer {
+                readers[id] = nil
                 socket.cancel()
                 sockets[id] = nil
                 attempts.remove(host.lowercased())
@@ -265,7 +271,8 @@ actor NetworkManager {
         let link = MessageLink(stream, peer, address, role, magic: magic)
         addresses[peer.name.lowercased()] = link.address
         links[ObjectIdentifier(link.socket)] = link
-        if role == .client || routes[peer.id] == nil { routes[peer.id] = link }
+        // Changing to a new socket can let button-up overtake button-down.
+        if routes[peer.id] == nil { routes[peer.id] = link }
         emit(.peers(peers, layout))
         send(local.announce(generated ? .heartbeatEx : .heartbeat, to: peer.id))
         if new && link.role == .server { layout.messages.forEach(send) }
@@ -340,9 +347,11 @@ actor NetworkManager {
 
     private func receive(_ stream: some MWBStream, from peer: Machine) async throws {
         var matrix = MatrixReceiver()
-        while running {
+        while true {
             let (packet, content) = try await stream.readEvent(for: local.id, magic: magic)
-            guard running else { break }
+            // Keep reading through the peer's EOF (bounded by stop's deadline).
+            // A heartbeat racing shutdown must not close a still-writing socket.
+            guard running else { continue }
             let type = packet.packageType
             // A switch may arrive before ClipboardDataEnd. Retire the prior
             // offer as soon as the first fragment arrives, as PowerToys does.
@@ -374,9 +383,10 @@ actor NetworkManager {
             case .clipboardDataEnd:
                 if let content, transfers.policy.permits(content.kind) { emit(.clipboard(content, .paste)) }
             case .clipboard, .machineSwitched, .clipboardAsk, .clipboardCapture:
+                if type == .machineSwitched { emit(.packet(peer, packet, receivedAt: .now)) }
                 clipboardSignal(packet, peer: peer)
             case .clipboardDragDropOperation where packet.des != local.id: break
-            default: emit(.packet(peer, packet))
+            default: emit(.packet(peer, packet, receivedAt: .now))
             }
         }
     }

@@ -87,6 +87,25 @@ final class SharingTests: XCTestCase {
         }
     }
 
+    func testShutdownDrainsButtonReleasesBeforeHidingAndDisconnecting() async throws {
+        try await withPair { host, guest in
+            // Stop immediately without yielding to the command consumer.
+            let messages: [UInt32] = [0x201, 0x204, 0x207, 0x202, 0x205, 0x208]
+            for message in messages {
+                host.submit(.send(MouseData(x: 32000, y: 12000, dwFlags: message).packet(to: guestID)))
+            }
+            host.submit(.send(MWBPacket(.hideMouse, to: guestID)))
+            await host.stop()
+            for expected in messages {
+                let packet = try await guest.input(.mouse)
+                XCTAssertEqual(MouseData(from: packet).dwFlags, expected)
+            }
+            let hide = try await guest.input(.hideMouse)
+            XCTAssertEqual(hide.des, guestID)
+            try await guest.waitForPeers(0)
+        }
+    }
+
     func testInlineTextAndBitmapFollowEachOtherWithoutMixing() async throws {
         try await withPair { host, guest in
             let original = ClipboardText(
@@ -134,12 +153,12 @@ final class SharingTests: XCTestCase {
                 case .clipboard(.image(let data), .paste):
                     XCTAssertEqual(data.prefix(image.count), image)
                     copyReceived = true
-                case .packet(_, let packet) where packet.packageType == .keyboard:
+                case .packet(_, let packet, _) where packet.packageType == .keyboard:
                     let key = KeyboardData(from: packet)
                     XCTAssertEqual(key.vkCode, 0x41)
                     events.append(key.isKeyUp ? "key up" : "key down")
                     checkpoints.append(position)
-                case .packet(_, let packet) where packet.packageType == .mouse:
+                case .packet(_, let packet, _) where packet.packageType == .mouse:
                     let data = MouseData(from: packet)
                     switch data.wmMessage {
                     case .mouseMove:
@@ -604,7 +623,7 @@ extension NetworkManager {
     }
     fileprivate nonisolated func input(_ type: PackageType) async throws -> MWBPacket {
         try await next { event in
-            if case .packet(_, let input) = event, input.packageType == type { return input }
+            if case .packet(_, let input, _) = event, input.packageType == type { return input }
             return nil
         }
     }

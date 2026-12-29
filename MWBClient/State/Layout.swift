@@ -60,7 +60,7 @@ struct Layout: Codable, Equatable, Sendable {
 
 /// Resolve names when the layout or online machines change. Border crossings
 /// and the four keyboard shortcuts then use the same snapshot of machine IDs.
-struct ResolvedLayout: Sendable {
+struct ResolvedLayout: Equatable, Sendable {
     let slots: [MachineID?]
     private var neighbors: [MachineID: [Edge: MachineID]] = [:]
 

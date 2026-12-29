@@ -99,13 +99,13 @@ final class AppCoordinator {
                 for peer in online { statuses[peer.name] = "Connected" }
             }
             if online != previous { show("\(online.count) remote machine(s) connected") }
-        case .packet(let peer, let packet):
+        case .packet(let peer, let packet, let receivedAt):
             switch packet.packageType {
             case .awake: PowerManager.shared.poke()
             case .captureScreenCommand:
                 if let clipboard { Task { await clipboard.sendScreenshot(to: peer.id) } }
             default:
-                if isSharingEnabled { input?.receive(packet, from: peer) }
+                if isSharingEnabled { input?.receive(packet, from: peer, receivedAt: receivedAt) }
             }
         case .clipboard(let content, let action):
             clipboard?.receive(content, action: action)

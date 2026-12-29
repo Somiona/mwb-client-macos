@@ -1,7 +1,18 @@
 import AppKit
 
 @MainActor
-final class CursorCapture {
+protocol CursorControl: AnyObject {
+    var position: CGPoint { get }
+    func capture(at point: CGPoint, hide: Bool, nativeDrag: Bool)
+    func maintain(at point: CGPoint)
+    func enterPanel()
+    func release(at point: CGPoint)
+    func park(at point: CGPoint)
+}
+
+@MainActor
+final class CursorCapture: CursorControl {
+    var position: CGPoint { .pointer }
     private let panel = CursorPanel(view: CursorView())
     private var hiddenAt: CGPoint?
     private var detached = false
@@ -15,7 +26,7 @@ final class CursorCapture {
             showCursor()
         }
 
-        CGWarpMouseCursorPosition(point)
+        park(at: point)
         if NSApp.isActive && !detached {
             detached = CGAssociateMouseAndMouseCursorPosition(0) == .success
         }
@@ -29,21 +40,38 @@ final class CursorCapture {
     // A warp alone never sends mouseEntered. Hand hover to our panel once,
     // below the HID tap, after any native drag has given up the cursor.
     func enterPanel() {
-        guard let hiddenAt, let source = CGEventSource(stateID: .privateState) else { return }
+        if let hiddenAt { hover(at: hiddenAt) }
+    }
+
+    private func hover(at point: CGPoint) {
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         source.localEventsSuppressionInterval = 0
         let hover = CGEvent(
-            mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: hiddenAt, mouseButton: .left)
+            mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)
         hover?.setIntegerValueField(.eventSourceUserData, value: InputCapture.injectionTag)
         hover?.post(tap: .cgSessionEventTap)
     }
 
-    func release(at point: CGPoint) {
+    func maintain(at point: CGPoint) {
+        // Tap events describe proposed cursor locations, even when consumed.
+        // Only correct actual drift instead of warping on every input report.
+        guard !detached, position.distance(to: point) > 2 else { return }
+        park(at: point)
+        if hiddenAt != nil { CursorView.invisible.set() }
+    }
+
+    func park(at point: CGPoint) {
         CGWarpMouseCursorPosition(point)
+    }
+
+    func release(at point: CGPoint) {
+        park(at: point)
         if detached {
             CGAssociateMouseAndMouseCursorPosition(1)
             detached = false
         }
         showCursor()
+        hover(at: point)
     }
 
     private func showCursor() {
@@ -113,11 +141,16 @@ class CursorView: NSView {
         addTrackingArea(
             NSTrackingArea(
                 rect: .zero,
-                options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .enabledDuringMouseDrag],
+                options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .cursorUpdate, .enabledDuringMouseDrag],
                 owner: self, userInfo: nil))
     }
 
     override func mouseEntered(with event: NSEvent) {
         if hidesPointer && window?.isVisible == true { Self.invisible.set() }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if hidesPointer && window?.isVisible == true { Self.invisible.set() }
+        else { super.cursorUpdate(with: event) }
     }
 }

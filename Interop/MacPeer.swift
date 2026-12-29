@@ -25,9 +25,9 @@ import Foundation
                     return
                 }
                 peer = peers.first
-            case .packet(let sender, let packet) where transferred && packet.packageType == .keyboard:
+            case .packet(let sender, let packet, _) where transferred && packet.packageType == .keyboard:
                 node.submit(.send(KeyboardData(from: packet).packet(to: sender.id)))
-            case .packet(_, let packet) where packet.packageType == .keyboard:
+            case .packet(_, let packet, _) where packet.packageType == .keyboard:
                 guard KeyboardData(from: packet).vkCode == 0x42 else { throw WireError.invalidMessage }
                 receivedB = true
             case .clipboard(.image(let bytes), .paste):

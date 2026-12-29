@@ -10,7 +10,7 @@ enum InputAction: Sendable {
     case recenter(CGPoint)
     case switched(MachineID)
     case press
-    case inspect(MachineID)
+    case inspect(MachineID, UInt64)
     case beginDrop(MachineID)
     case hideDrop
     case release
@@ -29,28 +29,26 @@ enum InputAction: Sendable {
 }
 
 struct InputRouter: Sendable {
-    private enum Press {
+    private enum Drag {
         case idle
         case local
         case inspecting(MachineID, CGPoint, CGPoint, Edge)
         case localOnly
         case file(FileOffer)
         case remote(MachineID, offered: Bool)
-        case remoteOnly(MachineID)
-        case releasedOnPeer
+    }
 
-        var beganRemotely: Bool {
-            switch self {
-            case .remote, .remoteOnly, .releasedOnPeer: true
-            default: false
-            }
-        }
+    private enum ButtonOwner: Equatable {
+        case local
+        case forwarded(MachineID)
+        // The old recipient was released on exit. Swallow the physical up.
+        case released
 
-        func isNativeDrag(_ type: CGEventType) -> Bool {
+        var remote: Bool {
             switch self {
-            case .idle: type == .leftMouseDragged
-            case .local, .inspecting, .localOnly: true
-            case .file, .remote, .remoteOnly, .releasedOnPeer: false
+            case .local: false
+            case .forwarded(let peer): peer != .all
+            case .released: true
             }
         }
     }
@@ -61,8 +59,13 @@ struct InputRouter: Sendable {
     private(set) var options: Preferences
     var fullscreenBlocked = false
     var showingDrop = false
-    private var press = Press.idle
+    private var drag = Drag.idle
+    private(set) var inspectionID: UInt64 = 0
+    private var buttons: [PointerButton: ButtonOwner] = [:]
     private var anchor: CGPoint?
+    private var parkedSince: UInt64 = 0
+    private var landingEdge: Edge?
+    private var incoming: (peer: MachineID, time: ContinuousClock.Instant, announced: Bool)?
     private enum HeldKey {
         case consumed
         case forwarded(KeyboardData)
@@ -86,69 +89,151 @@ struct InputRouter: Sendable {
         return actions
     }
 
+    func isCurrent(_ action: InputAction, visit: UInt64) -> Bool {
+        switch action {
+        case .capture(let point), .recenter(let point):
+            // A peer-to-peer switch keeps the same Mac parking surface.
+            return route.remote && visit >= parkedSince && anchor == point
+        default: return visit == route.generation
+        }
+    }
+
     mutating func update(_ peers: [Machine], layout: Layout) {
-        route.layout = ResolvedLayout(layout, online: peers + [route.local])
+        let resolved = ResolvedLayout(layout, online: peers + [route.local])
+        if route.layout != resolved {
+            route.invalidateMotion()
+            incoming = nil
+        }
+        route.layout = resolved
         let online = route.layout.slots
         if route.remote && !online.contains(route.destination) { restore() }
-        if case .inspecting(let target, _, _, _) = press, !online.contains(target) {
+        if case .inspecting(let target, _, _, let edge) = drag,
+            resolved.neighbor(of: local, toward: edge) != target
+        {
             cancelDrag()
         }
-        if case .remote(let source, _) = press, !online.contains(source) { cancelDrag() }
+        if case .remote(let source, _) = drag, !online.contains(source) { cancelDrag() }
     }
 
     mutating func configure(_ new: Preferences) {
         if options.clipboard.permits(.file) && !new.clipboard.permits(.file) {
-            if case .file = press { restore() } else { cancelDrag() }
+            if case .file = drag { restore() } else { cancelDrag() }
+        }
+        if options.relative != new.relative {
+            if route.remote { restore() }
+            route.invalidateMotion()
         }
         options = new
     }
 
     mutating func displaysChanged(_ desktop: Desktop) {
         route.desktop = desktop
+        route.invalidateMotion()
+        // A return may have committed on the HID thread while its landing
+        // was still queued on the main thread for a now-disconnected screen.
+        if !route.remote, let index = actions.lastIndex(where: \.controlsCursor) {
+            actions[index] = .land(desktop.visiblePoint(desktop.quartz(route.location), crossing: landingEdge))
+        }
         restore()
     }
 
-    mutating func reset() {
+    mutating func reset(interrupted: Bool = false) {
         restore()
         heldKeys.removeAll()
-        press = .idle
+        // The tap is re-enabled in place after an interruption. Do not
+        // deliver a trailing up to a Mac that never saw its down.
+        if interrupted {
+            buttons = buttons.filter { $0.value == .released }
+        } else {
+            buttons.removeAll()
+        }
+        drag = .idle
+        incoming = nil
+        route.invalidateMotion()
     }
 
     mutating func restore() {
-        cancelDrag()
+        if route.destination == local { cancelDrag() }
+        route.cancelContact()
         switchTo(local, at: route.location)
+    }
+
+    // MachineSwitched is a clipboard notification, not an acknowledgement.
+    // It can corroborate a new input stream but never changes ownership alone.
+    mutating func announce(_ peer: MachineID, at time: ContinuousClock.Instant) {
+        guard route.remote, time >= route.entered, route.layout.slots.contains(peer) else { return }
+        incoming = (peer, time, true)
+    }
+
+    mutating func endIncoming(_ peer: MachineID) {
+        if incoming?.peer == peer { incoming = nil }
+    }
+
+    enum IncomingInput { case move, press, release, scroll }
+
+    mutating func accept(
+        _ input: IncomingInput, from peer: MachineID, at received: ContinuousClock.Instant, landing: CGPoint? = nil
+    ) -> Bool {
+        // Only compare local receive times. A UI backlog must not let input
+        // queued before a handoff undo the HID thread's newer decision.
+        guard route.generation == 0 || received >= route.entered else { return false }
+        guard route.remote else { return true }
+        guard route.layout.slots.contains(peer), input == .move || input == .press,
+            buttons.values.allSatisfy({ $0 == .released })
+        else { return false }
+        // A single delayed move, stray up or wheel cannot pull control back.
+        // Peers without an announcement can still take over by moving.
+        guard let evidence = incoming, evidence.peer == peer, received >= evidence.time,
+            received - evidence.time <= (evidence.announced ? .milliseconds(250) : .milliseconds(50))
+        else {
+            if input == .move, received - route.entered >= PointerMotion.confirmation {
+                incoming = (peer, received, false)
+            }
+            return false
+        }
+        switchTo(local, at: landing ?? route.location, now: received)
+        return true
     }
 
     private mutating func cancelDrag() {
         actions.append(.cancel)
-        switch press {
+        switch drag {
         case .file:
             submit(.clipboard(.cancelDrag))
-            press = .localOnly
+            drag = .localOnly
         case .remote(let source, let offered):
             if offered && route.remote && route.destination != source {
                 submit(.send(MWBPacket(.clipboardDragDropEnd, to: route.destination)))
             }
-            press = .remoteOnly(source)
-        case .local, .inspecting: press = .localOnly
-        case .idle, .localOnly, .remoteOnly, .releasedOnPeer: break
+            if source != route.destination, buttons[.left] == .forwarded(source) {
+                release(.left, on: source)
+            }
+            drag = .idle
+        case .local, .inspecting: drag = .localOnly
+        case .idle, .localOnly: break
         }
     }
 
-    mutating func inspected(_ file: FileOffer?, for target: MachineID, now: ContinuousClock.Instant = .now) -> Bool
-    {
-        guard case .inspecting(target, let point, let departure, let edge) = press else { return false }
+    mutating func inspected(
+        _ file: FileOffer?, for target: MachineID, request: UInt64, now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        guard request == inspectionID, case .inspecting(target, let point, let departure, let edge) = drag
+        else { return false }
         guard let file, options.clipboard.permits(.file) else {
-            press = .localOnly
+            drag = .localOnly
             return false
         }
-        press = .file(file)
+        drag = .file(file)
         switchTo(target, at: point, departure: departure, edge: edge, now: now)
         return true
     }
 
     mutating func offered(from source: MachineID) {
-        if case .remote(source, _) = press { press = .remote(source, offered: true) }
+        if case .remote(source, _) = drag {
+            // PowerToys releases its own native drag in WM_HIDE_DD_HELPER.
+            drag = .remote(source, offered: true)
+            buttons[.left] = .released
+        }
     }
 
     mutating func nextMachine(
@@ -163,11 +248,11 @@ struct InputRouter: Sendable {
     // Order the drag notification before HideMouse, the first move and any
     // following release, even if the AppKit thread has not run yet.
     private mutating func redirectDrag(to target: MachineID) {
-        switch press {
+        switch drag {
         case .file(let file):
             if route.remote { submit(.clipboard(.cancelDrag)) }
             if target == local || target == .all {
-                press = .local
+                drag = .local
                 actions.append(.cancel)
             } else {
                 submit(.clipboard(.drag(file, target)))
@@ -203,32 +288,41 @@ struct InputRouter: Sendable {
             submit(.send(key.release.packet(to: previous)))
             heldKeys[code] = previous == .all ? nil : .consumed
         }
-        // HideMouse releases keyboard modifiers on Windows. A cancelled
-        // button gesture still needs its own release on the original peer.
-        if case .remoteOnly(previous) = press {
-            forward(.lButtonUp)
-            press = .releasedOnPeer
-        }
+        if edge == nil { cancelDrag() }
         if options.clipboard.permits(.file) { redirectDrag(to: target) }
+        for button in PointerButton.allCases where buttons[button] == .forwarded(previous) {
+            // Explorer must still see left-down when it inspects the drag.
+            // Its confirmation or the actual mouse-up will finish this one.
+            if button == .left, case .remote(previous, false) = drag { continue }
+            release(button, on: previous)
+        }
         let wasRemote = route.remote
         if wasRemote { submit(.send(MWBPacket(.hideMouse, to: previous))) }
         // Committing the destination also transfers input ownership. Cursor
         // placement is a one-way notification to AppKit, never a gate on input.
-        route.select(target, at: point, crossing: edge, now: now)
+        route.select(target, at: point, now: now)
+        incoming = nil
         if wasRemote != route.remote {
             // If AppKit fell behind, apply only the final cursor placement.
             // Drag, key and clipboard operations keep their original order.
             actions.removeAll(where: \.controlsCursor)
         }
         if route.remote && !wasRemote {
-            let center = route.desktop.parkingPoint(near: departure ?? route.desktop.quartz(route.location))
-            anchor = center
+            let parking = route.desktop.parkingPoint(
+                near: departure ?? route.desktop.quartz(route.location), crossing: edge)
+            anchor = parking
+            parkedSince = route.generation
             actions.append(.releaseInjectedInput)
-            actions.append(.capture(center))
+            actions.append(.capture(parking))
         } else if wasRemote && !route.remote {
             anchor = nil
+            landingEdge = edge
             let proposed = route.desktop.quartz(route.location)
             actions.append(.land(route.desktop.visiblePoint(proposed, crossing: edge)))
+        }
+        actions.removeAll {
+            if case .switched = $0 { return true }
+            return false
         }
         if target == .all { return }
         actions.append(.switched(target))
@@ -250,13 +344,14 @@ struct InputRouter: Sendable {
     }
 
     mutating func physical(_ input: CapturedInput, now: ContinuousClock.Instant = .now) -> InputDisposition {
+        if incoming?.announced == false { incoming = nil }
         if now >= nextActivity {
             nextActivity = now + .seconds(1)
             submit(.activity(options.blockScreenSaver))
         }
         switch input {
         case .interrupted:
-            reset()
+            reset(interrupted: true)
             return .pass
         case .key(let type, let code, let flags, let repeatKey):
             return keyboard(type, code, flags, repeatKey: repeatKey, now: now) ? .consume : .pass
@@ -297,7 +392,7 @@ struct InputRouter: Sendable {
         if repeatKey { return false }
         guard let key = mapping.key(code) else { return route.remote }
         if key.vkCode == 0x1B {
-            if case .file = press {
+            if case .file = drag {
                 restore()
                 return false
             }
@@ -356,58 +451,96 @@ struct InputRouter: Sendable {
         if sample.message == .mouseMove {
             if route.destination == local { return localMotion(sample, now: now) }
             if route.remote { return remoteMotion(sample, now: now) }
-
-            route.track(sample.position, delta: sample.delta)
-            forward(sample.message)
+            _ = route.track(sample, canCross: false, blockCorners: false, now: now)
+            forward(.mouseMove)
             return .pass
         }
 
-        if sample.type == .leftMouseDown {
-            if route.remote {
-                press =
-                    options.clipboard.permits(.file)
-                    ? .remote(route.destination, offered: false) : .remoteOnly(route.destination)
-            } else {
-                press = .local
-            }
-            actions.append(.press)
-        }
-        if sample.type == .leftMouseUp {
-            defer { press = .idle }
-            actions.append(.release)
-            if case .releasedOnPeer = press { return .consume }
-            if route.destination != local { forward(.lButtonUp) }
-            if press.beganRemotely { return .consume }
-            if case .file = press, let anchor {
-                submit(.clipboard(.released))
-                return .finishDrag(at: anchor)
-            }
-        } else {
+        route.cancelContact()
+        guard let (button, down) = sample.button else {
             if route.destination != local { forward(sample.message, wheel: sample.wheel) }
-            if sample.type == .rightMouseUp { cancelDrag() }
+            return route.remote ? .consume : .pass
+        }
+        if !down { return mouseUp(button) }
+
+        // A missing up must not turn a second click into a stuck drag.
+        if case .forwarded(let peer) = buttons[button] { release(button, on: peer) }
+        if button == .left {
+            actions.append(.press)
+            if route.remote {
+                drag = options.clipboard.permits(.file) ? .remote(route.destination, offered: false) : .idle
+            } else {
+                drag = .local
+            }
+        }
+        if route.destination == local {
+            buttons[button] = .local
+        } else {
+            buttons[button] = .forwarded(route.destination)
+            forward(sample.message, wheel: sample.wheel)
         }
         return route.remote ? .consume : .pass
     }
 
+    private mutating func release(_ button: PointerButton, on owner: MachineID) {
+        forward(button.release, wheel: button.wheel, to: owner)
+        buttons[button] = owner == .all ? .local : .released
+        // A late up can make the previous Windows pointer visible again.
+        if owner != route.destination, owner != .all {
+            submit(.send(MWBPacket(.hideMouse, to: owner)))
+        }
+    }
+
+    private mutating func mouseUp(_ button: PointerButton) -> InputDisposition {
+        guard let owner = buttons[button] else { return route.remote ? .consume : .pass }
+        defer { buttons[button] = nil }
+        if case .forwarded(let peer) = owner { release(button, on: peer) }
+        if button == .left {
+            defer { drag = .idle }
+            actions.append(.release)
+            switch drag {
+            case .file where route.remote:
+                // Finder still owns the native up. The drop recipient needs its
+                // own WM_LBUTTONUP even though it never received a down.
+                forward(.lButtonUp)
+                submit(.clipboard(.released))
+                if let anchor { return .finishDrag(at: anchor) }
+            case .remote(let source, true) where route.remote && source != route.destination:
+                forward(.lButtonUp)
+            default: break
+            }
+        } else if button == .right {
+            cancelDrag()
+        }
+        return owner.remote ? .consume : .pass
+    }
+
     private mutating func localMotion(_ sample: PointerSample, now: ContinuousClock.Instant) -> InputDisposition {
-        if case .inspecting(_, _, _, let edge) = press,
-            route.desktop.edge(at: sample.position, blockCorners: false) != edge
+        let allowed = !fullscreenBlocked && allowsSwitch(sample.flags)
+        if case .inspecting(_, _, _, let edge) = drag,
+            !allowed || route.desktop.edge(at: sample.position, blockCorners: options.blockCorners) != edge
         {
             actions.append(.cancel)
-            press = .local
+            drag = .local
         }
 
-        if !fullscreenBlocked, allowsSwitch(sample.flags),
-            let next = route.crossing(at: sample.position, blockCorners: options.blockCorners, now: now)
-        {
-            // A native drag stays local until AppKit confirms a file.
-            if press.isNativeDrag(sample.type) {
-                if case .local = press, sample.type == .leftMouseDragged, options.clipboard.permits(.file) {
-                    press = .inspecting(next.id, next.point, sample.position, next.edge)
-                    actions.append(.inspect(next.id))
-                }
-                return .pass
+        let owner = sample.draggedButton.flatMap { buttons[$0] }
+        let nativeDrag = (sample.draggedButton != nil && owner?.remote != true)
+            || buttons.values.contains { !$0.remote }
+        let next = route.track(
+            sample, canCross: allowed && !nativeDrag, blockCorners: options.blockCorners, now: now)
+        if nativeDrag {
+            // Finder has to confirm an actual file before we leave the Mac.
+            if allowed, case .local = drag, sample.type == .leftMouseDragged, options.clipboard.permits(.file),
+                let edge = route.crossing(at: sample.position, blockCorners: options.blockCorners)
+            {
+                drag = .inspecting(edge.id, edge.point, sample.position, edge.edge)
+                inspectionID &+= 1
+                actions.append(.inspect(edge.id, inspectionID))
             }
+            return .pass
+        }
+        if let next {
             switchTo(next.id, at: next.point, departure: sample.position, edge: next.edge, now: now)
             return .consume
         }
@@ -416,41 +549,37 @@ struct InputRouter: Sendable {
             if case .indicator = actions.last { actions.removeLast() }
             actions.append(.indicator(sample.position))
         }
-        // No local button-down was delivered for a drag that originated on a peer.
-        return press.beganRemotely && sample.type == .leftMouseDragged ? .moveLocally : .pass
+        return owner?.remote == true ? .moveLocally : .pass
     }
 
     private mutating func remoteMotion(_ sample: PointerSample, now: ContinuousClock.Instant) -> InputDisposition {
-        // Pin the Mac even on a move between two remote computers. Switching
-        // back to the Mac replaces this placement with the landing point.
         if let anchor, sample.position != anchor, !actions.contains(where: \.controlsCursor) {
             actions.append(.recenter(anchor))
         }
+        let previous = route.location
         if options.relative {
-            if sample.deviceDelta != .zero {
-                route.trackRelative(sample.deviceDelta)
-                forward(.mouseMove, delta: sample.deviceDelta)
-            }
-            return .consume
-        }
-        route.track(sample.position, delta: sample.delta)
-        if allowsSwitch(sample.flags),
-            let next = route.crossing(at: sample.position, blockCorners: options.blockCorners, now: now)
+            let delta = route.trackRelative(sample, now: now)
+            if delta != .zero { forward(.mouseMove, delta: delta) }
+        } else if let next = route.track(
+            sample, canCross: allowsSwitch(sample.flags), blockCorners: options.blockCorners, now: now)
         {
             switchTo(next.id, at: next.point, edge: next.edge, now: now)
-        } else {
+        } else if route.location != previous {
             forward(.mouseMove)
         }
         return .consume
     }
 
-    private func forward(_ message: WMMouseMessage, delta: CGPoint = .zero, wheel: Int32 = 0) {
+    private func forward(
+        _ message: WMMouseMessage, delta: CGPoint = .zero, wheel: Int32 = 0, to peer: MachineID? = nil
+    ) {
+        let destination = peer ?? route.destination
         let data =
-            route.remote && options.relative
+            destination != .all && options.relative
             ? MouseData.relative(delta, message: message, wheel: wheel)
             : MouseData(
                 x: Int32(route.location.x), y: Int32(route.location.y), wheelDelta: wheel,
                 dwFlags: message.rawValue)
-        submit(.send(data.packet(to: route.destination)))
+        submit(.send(data.packet(to: destination)))
     }
 }

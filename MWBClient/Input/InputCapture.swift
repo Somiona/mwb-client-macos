@@ -33,12 +33,37 @@ struct PointerSample: Sendable {
     let message: WMMouseMessage
     let wheel: Int32
 
+    var button: (key: PointerButton, down: Bool)? {
+        switch message {
+        case .lButtonDown, .lButtonUp: (.left, message == .lButtonDown)
+        case .rButtonDown, .rButtonUp: (.right, message == .rButtonDown)
+        case .mButtonDown, .mButtonUp: (.middle, message == .mButtonDown)
+        case .xButtonDown, .xButtonUp: (wheel == 1 ? .back : .forward, message == .xButtonDown)
+        default: nil
+        }
+    }
+
+    var draggedButton: PointerButton? {
+        switch type {
+        case .leftMouseDragged: .left
+        case .rightMouseDragged: .right
+        case .otherMouseDragged: otherButton
+        default: nil
+        }
+    }
+
+    private var otherButton: PointerButton = .middle
+
     init(_ type: CGEventType, _ event: CGEvent) {
         self.type = type
         position = event.location
         flags = event.flags
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            if type == .otherMouseDragged {
+                let number = event.getIntegerValueField(.mouseEventButtonNumber)
+                otherButton = number == 2 ? .middle : (number == 3 ? .back : .forward)
+            }
             delta = CGPoint(
                 x: Int(event.getIntegerValueField(.mouseEventDeltaX)),
                 y: Int(event.getIntegerValueField(.mouseEventDeltaY)))
@@ -75,6 +100,21 @@ struct PointerSample: Sendable {
         }
         wheel = 0
     }
+}
+
+enum PointerButton: CaseIterable, Sendable {
+    case left, right, middle, back, forward
+
+    var release: WMMouseMessage {
+        switch self {
+        case .left: .lButtonUp
+        case .right: .rButtonUp
+        case .middle: .mButtonUp
+        case .back, .forward: .xButtonUp
+        }
+    }
+
+    var wheel: Int32 { self == .back ? 1 : (self == .forward ? 2 : 0) }
 }
 
 @MainActor

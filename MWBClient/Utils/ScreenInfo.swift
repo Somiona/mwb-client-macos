@@ -4,21 +4,26 @@ struct Desktop: Equatable, Sendable {
     let bounds: CGRect
     let primary: CGRect
     let displays: [CGRect]
+    private let usable: [CGRect]
 
-    init(displays: [CGRect]) {
+    init(displays: [CGRect], usable: [CGRect]? = nil) {
         precondition(!displays.isEmpty)
         self.displays = displays
+        self.usable = usable ?? displays
         primary = displays.first(where: { $0.origin == .zero }) ?? displays[0]
         bounds = displays.reduce(.null) { $0.union($1) }
     }
 
     @MainActor static func current() -> Desktop {
         let main = CGDisplayBounds(CGMainDisplayID())
-        let screens = NSScreen.screens.map { screen in
-            let frame = screen.frame
-            return CGRect(x: frame.minX, y: main.height - frame.maxY, width: frame.width, height: frame.height)
+        func quartzFrame(_ frame: CGRect) -> CGRect {
+            CGRect(x: frame.minX, y: main.height - frame.maxY, width: frame.width, height: frame.height)
         }
-        return Desktop(displays: screens.isEmpty ? [main] : screens)
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return Desktop(displays: [main]) }
+        return Desktop(
+            displays: screens.map { quartzFrame($0.frame) },
+            usable: screens.map { quartzFrame($0.visibleFrame) })
     }
 
     func quartz(_ point: CGPoint) -> CGPoint {
@@ -38,9 +43,25 @@ struct Desktop: Equatable, Sendable {
         displays.first(where: { $0.contains(point) }) ?? primary
     }
 
-    func parkingPoint(near point: CGPoint) -> CGPoint {
-        let screen = screen(at: point)
-        return CGPoint(x: screen.midX.rounded(), y: screen.midY.rounded())
+    // Keep the pointer on the departure display. A background menu-bar app
+    // cannot count on hiding the system cursor or detaching the device.
+    func parkingPoint(near point: CGPoint, crossing edge: Edge? = nil) -> CGPoint {
+        let display = screen(at: visiblePoint(point))
+        let area = usable.first(where: { display.contains($0) && !$0.isEmpty }) ?? display
+        let side = edge ?? Edge.allCases.min {
+            $0.distance(from: point, in: display) < $1.distance(from: point, in: display)
+        } ?? .right
+        let safe = area.insetBy(dx: min(8, area.width / 4), dy: min(8, area.height / 4))
+        let dx = min(48, safe.width / 2)
+        let dy = min(48, safe.height / 2)
+        let x = min(safe.maxX - dx, max(safe.minX + dx, point.x)).rounded()
+        let y = min(safe.maxY - dy, max(safe.minY + dy, point.y)).rounded()
+        switch side {
+        case .left: return CGPoint(x: safe.minX, y: y)
+        case .right: return CGPoint(x: safe.maxX, y: y)
+        case .top: return CGPoint(x: x, y: safe.minY)
+        case .bottom: return CGPoint(x: x, y: safe.maxY)
+        }
     }
 
     // The desktop's bounding rectangle can include gaps between offset displays.
@@ -73,10 +94,14 @@ struct Desktop: Equatable, Sendable {
         return blockCorners && displays.contains(where: { $0.nearCorner(point) }) ? nil : edge
     }
 
-    func virtualEdge(at point: CGPoint, blockCorners: Bool) -> Edge? {
-        let pixel = CGPoint(
+    func virtualPixel(_ point: CGPoint) -> CGPoint {
+        CGPoint(
             x: primary.minX + point.x * primary.width / 65535,
             y: primary.minY + point.y * primary.height / 65535)
+    }
+
+    func virtualEdge(at point: CGPoint, blockCorners: Bool) -> Edge? {
+        let pixel = virtualPixel(point)
         guard let edge = primary.boundary(at: pixel) else { return nil }
         return blockCorners && primary.nearCorner(pixel) ? nil : edge
     }
